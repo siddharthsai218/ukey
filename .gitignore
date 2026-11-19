@@ -23,6 +23,11 @@ android/app/*.iml
 *.swo
 .vscode/
 
+# Certificates & Keys
+*.pem
+*.key
+*.crt
+
 # Internal Agent & Planning Artifacts
 .agents/
 skills-lock.json
