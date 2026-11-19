@@ -17,6 +17,7 @@ Security model:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -72,6 +73,8 @@ class PairingManager:
                 data = json.load(f)
             self._pin = data.get("active_pin", "")
             self._pin_created_at = float(data.get("pin_created_at", 0.0))
+            self._failed_pin_attempts = int(data.get("failed_pin_attempts", 0))
+            self._pin_lockout_until = float(data.get("pin_lockout_until", 0.0))
             self._paired_devices.clear()
             for thash, dev in data.get("paired_devices", {}).items():
                 self._paired_devices[thash] = PairedDevice(
@@ -86,9 +89,15 @@ class PairingManager:
     def save(self) -> None:
         """Atomically persist pairing data to disk."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.chmod(0o700)
+        except OSError:
+            pass
         payload = {
             "active_pin": self._pin,
             "pin_created_at": self._pin_created_at,
+            "failed_pin_attempts": self._failed_pin_attempts,
+            "pin_lockout_until": self._pin_lockout_until,
             "paired_devices": {thash: dev.to_dict() for thash, dev in self._paired_devices.items()},
         }
         temp_file = tempfile.NamedTemporaryFile(
@@ -135,7 +144,7 @@ class PairingManager:
             return None
 
         clean_pin = pin.strip().replace(" ", "")
-        if not self._pin or clean_pin != self._pin:
+        if not self._pin or not hmac.compare_digest(clean_pin, self._pin):
             self._failed_pin_attempts += 1
             if self._failed_pin_attempts >= 5:
                 self._pin_lockout_until = now + 60.0  # Lock out for 60 seconds

@@ -225,6 +225,26 @@ class CtapTests(unittest.TestCase):
         self.assertEqual(result[1], "none")
         self.assertEqual(result[3], {})
 
+    def test_sign_count_persists_across_reloads(self) -> None:
+        import os
+        import tempfile
+        import shutil
+        temp_dir = tempfile.mkdtemp()
+        try:
+            cred_file = os.path.join(temp_dir, "credentials.json")
+            engine1 = daemon_mod.Ctap2Engine(FakeSigner(), cred_file=cred_file)
+            self.assertEqual(engine1._sign_count, 0)
+            engine1._next_sign_count()
+            engine1._next_sign_count()
+            self.assertEqual(engine1._sign_count, 2)
+
+            # Re-instantiate from the same file
+            engine2 = daemon_mod.Ctap2Engine(FakeSigner(), cred_file=cred_file)
+            self.assertEqual(engine2._sign_count, 2)
+            self.assertEqual(engine2._next_sign_count(), 3)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 class CtaphidTests(unittest.TestCase):
     def setUp(self) -> None:

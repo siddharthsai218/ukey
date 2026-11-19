@@ -173,18 +173,13 @@ HTML_DASHBOARD = """<!DOCTYPE html>
     <!-- One-Time Pairing PIN -->
     <div class="card">
       <div class="card-title">
-        <span>One-Time Pairing PIN</span>
-        <button class="btn-sm" onclick="generateNewPin()">Generate New</button>
+        <span>Device Pairing</span>
       </div>
       <p style="color:var(--text-muted); font-size:11.5px; margin-bottom:12px;">
-        Enter this 6-digit PIN in your Android app <b>once</b>. The phone stores a device token and reconnects with it until the token is revoked.
+        To pair a new phone, run <code style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">ukeyctl pair</code> in your terminal to generate and view the secure one-time PIN.
       </p>
-      <div class="pin-display">
-        <div class="pin-num" id="activePin">------</div>
-        <div class="pin-note">No PIN needed after pairing · revoke anytime</div>
-      </div>
       <div style="font-size:11px; color:var(--text-muted);">
-        Connection Target: <code id="hostTarget" style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">10.59.72.79:8443</code>
+        Connection Target: <code id="hostTarget" style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">127.0.0.1:8443</code>
       </div>
     </div>
 
@@ -254,8 +249,6 @@ function render(data) {
     masterTitle.textContent = "uKey Biometric Interception: PAUSED";
   }
 
-  // Active PIN
-  document.getElementById('activePin').textContent = data.active_pin || "------";
   if (data.lan_ip) {
     document.getElementById('hostTarget').textContent = `${data.lan_ip}:${data.port || 8443}`;
   }
@@ -285,11 +278,6 @@ async function toggleMaster() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled: next })
   });
-  fetchStatus();
-}
-
-async function generateNewPin() {
-  await fetch('/api/pin/new', { method: 'POST' });
   fetchStatus();
 }
 
@@ -377,11 +365,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             enabled = bool(data.get("enabled", True))
             server.set_enabled(enabled)
             self._send_json({"status": "ok", "enabled": enabled})
-            return
-
-        if parsed.path == "/api/pin/new":
-            pin = server.generate_new_pin()
-            self._send_json({"status": "ok", "pin": pin})
             return
 
         if parsed.path == "/api/devices/revoke":

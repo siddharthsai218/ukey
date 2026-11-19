@@ -242,6 +242,16 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1", help="daemon address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8443, help="daemon port (default 8443)")
     parser.add_argument(
+        "--token",
+        default=os.environ.get("UKEY_SIGNER_TOKEN", ""),
+        help="pairing token for authentication",
+    )
+    parser.add_argument(
+        "--pin",
+        default=os.environ.get("UKEY_PAIRING_PIN", ""),
+        help="6-digit pairing PIN if first-time pairing",
+    )
+    parser.add_argument(
         "--delay-ms",
         type=int,
         default=int(os.environ.get("UKEY_SIGNER_DELAY_MS", "0")),
@@ -275,6 +285,44 @@ def main() -> int:
             continue
 
         LOG.info("connected to daemon")
+        token = args.token
+        if not token and args.pin:
+            # First-time pair
+            conn.sendall(json.dumps({"action": "pair", "pin": args.pin, "device_name": "Mock Signer"}).encode("utf-8") + b"\n")
+            line = conn.makefile().readline()
+            try:
+                resp = json.loads(line)
+                if resp.get("status") == "ok":
+                    token = resp.get("token", "")
+                    LOG.info("successfully paired with daemon; token received")
+                else:
+                    LOG.error("pairing failed: %s", resp.get("error"))
+                    conn.close()
+                    stop.wait(1.0)
+                    continue
+            except Exception as exc:
+                LOG.error("invalid handshake response: %s", exc)
+                conn.close()
+                stop.wait(1.0)
+                continue
+        elif token:
+            # Returning auth
+            conn.sendall(json.dumps({"action": "auth", "token": token, "device_name": "Mock Signer"}).encode("utf-8") + b"\n")
+            line = conn.makefile().readline()
+            try:
+                resp = json.loads(line)
+                if resp.get("status") != "ok":
+                    LOG.error("authentication failed: %s", resp.get("error"))
+                    conn.close()
+                    stop.wait(1.0)
+                    continue
+                LOG.info("authenticated successfully with daemon")
+            except Exception as exc:
+                LOG.error("invalid auth response: %s", exc)
+                conn.close()
+                stop.wait(1.0)
+                continue
+
         conn.settimeout(None)
         try:
             _serve_connection(conn, signer, stop)

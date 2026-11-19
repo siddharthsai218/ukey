@@ -28,6 +28,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -282,21 +283,10 @@ class SignerBridge:
 
     def _perform_handshake(self, conn: socket.socket, addr: tuple[str, int]) -> bool:
         peer_ip, peer_port = addr
-        is_local = peer_ip in ("127.0.0.1", "::1", "localhost")
         if self.pairing_manager is None:
             self.peer_ip = peer_ip
             self.peer_device_name = "Local / Unrestricted"
             return True
-
-        if is_local:
-            try:
-                readable, _, _ = select.select([conn], [], [], 0.15)
-            except (OSError, ValueError):
-                return False
-            if not readable:
-                self.peer_ip = peer_ip
-                self.peer_device_name = "Localhost Mock"
-                return True
 
         buffer = b""
         start_t = time.monotonic()
@@ -632,6 +622,7 @@ class Ctap2Engine:
         aaguid: bytes = AAGUID,
         attestation: str = "self",
         is_enabled: Optional[Callable[[], bool]] = None,
+        cred_file: Optional[str] = None,
     ) -> None:
         if attestation not in ("self", "none"):
             raise ValueError("attestation must be 'self' or 'none'")
@@ -642,16 +633,23 @@ class Ctap2Engine:
         self.credentials: dict[bytes, Credential] = {}
         self._sign_count = 0
         self._engine_lock = threading.Lock()
-        self._cred_file = os.path.expanduser("~/.config/ukey/credentials.json")
+        self._cred_file = cred_file or os.path.expanduser("~/.config/ukey/credentials.json")
         self._load_credentials()
 
     def _load_credentials(self) -> None:
         if not os.path.exists(self._cred_file):
             return
         try:
-            with open(self._cred_file, "r") as f:
-                data = json.load(f)
-            for item in data:
+            with open(self._cred_file, "r", encoding="utf-8") as f:
+                raw_data = json.load(f)
+            if isinstance(raw_data, dict):
+                self._sign_count = int(raw_data.get("sign_count", 0))
+                items = raw_data.get("credentials", [])
+            elif isinstance(raw_data, list):
+                items = raw_data
+            else:
+                items = []
+            for item in items:
                 cid = bytes.fromhex(item["cred_id"])
                 self.credentials[cid] = Credential(
                     cred_id=cid,
@@ -660,16 +658,21 @@ class Ctap2Engine:
                     y=bytes.fromhex(item.get("y", "")),
                     created_at=item.get("created_at", 0.0),
                 )
-            LOG.info("Loaded %d credentials from %s", len(self.credentials), self._cred_file)
+            LOG.info("Loaded %d credentials (sign_count=%d) from %s", len(self.credentials), self._sign_count, self._cred_file)
         except Exception as exc:
             LOG.warning("Failed to load credentials from %s: %s", self._cred_file, exc)
 
     def _save_credentials(self) -> None:
         try:
-            os.makedirs(os.path.dirname(self._cred_file), exist_ok=True)
-            data = []
+            parent_dir = os.path.dirname(self._cred_file)
+            os.makedirs(parent_dir, exist_ok=True)
+            try:
+                os.chmod(parent_dir, 0o700)
+            except OSError:
+                pass
+            creds_data = []
             for c in self.credentials.values():
-                data.append(
+                creds_data.append(
                     {
                         "cred_id": c.cred_id.hex(),
                         "rp_id": c.rp_id,
@@ -678,15 +681,31 @@ class Ctap2Engine:
                         "created_at": c.created_at,
                     }
                 )
-            with open(self._cred_file, "w") as f:
-                json.dump(data, f, indent=2)
+            payload = {
+                "sign_count": self._sign_count,
+                "credentials": creds_data,
+            }
+            temp_file = tempfile.NamedTemporaryFile(
+                mode="w",
+                dir=parent_dir,
+                delete=False,
+                encoding="utf-8",
+            )
+            json.dump(payload, temp_file, indent=2)
+            temp_file.flush()
+            os.fsync(temp_file.fileno())
+            temp_file.close()
+            os.replace(temp_file.name, self._cred_file)
+            os.chmod(self._cred_file, 0o600)
         except Exception as exc:
             LOG.warning("Failed to save credentials to %s: %s", self._cred_file, exc)
 
     def _next_sign_count(self) -> int:
         with self._engine_lock:
             self._sign_count = (self._sign_count + 1) & 0xFFFFFFFF
-            return self._sign_count
+            val = self._sign_count
+        self._save_credentials()
+        return val
 
     def handle(
         self,
@@ -1257,7 +1276,6 @@ class UKeyDaemon:
             "connected": self.signer.connected,
             "peer_ip": self.signer.peer_ip,
             "peer_device_name": self.signer.peer_device_name,
-            "active_pin": self.pairing_manager.get_or_create_pin(),
             "lan_ip": get_primary_ip() if getattr(self.args, "wireless", False) else "127.0.0.1",
             "port": self.args.port,
             "paired_devices": self.pairing_manager.list_devices(),

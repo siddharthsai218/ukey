@@ -48,13 +48,13 @@ class TestSignerBridgeHandshake(unittest.TestCase):
         self.bridge.stop()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
-    def test_localhost_unprompted_client_accepted(self) -> None:
-        """Localhost clients (like test mock_signer) that send no handshake are accepted."""
+    def test_unauthenticated_client_rejected_and_dropped(self) -> None:
+        """Unauthenticated clients that send no handshake or credentials are rejected and dropped."""
         client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
         try:
-            # Wait briefly for bridge to accept
-            time.sleep(0.3)
-            self.assertTrue(self.bridge.connected)
+            # Client sends nothing; bridge should drop it after handshake timeout
+            time.sleep(3.2)
+            self.assertFalse(self.bridge.connected)
         finally:
             client.close()
 

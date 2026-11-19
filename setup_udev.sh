@@ -40,7 +40,10 @@ udevadm settle || true
 # Grant immediate ACL access to the running user
 ACTUAL_USER="${SUDO_USER:-$USER}"
 if [[ -n "$ACTUAL_USER" && -e /dev/uhid ]]; then
-    setfacl -m u:"$ACTUAL_USER":rw /dev/uhid 2>/dev/null || chmod 0666 /dev/uhid 2>/dev/null || true
+    if ! setfacl -m u:"$ACTUAL_USER":rw /dev/uhid 2>/dev/null; then
+        echo "ERROR: setfacl failed on /dev/uhid. Ensure the 'acl' package is installed." >&2
+        exit 1
+    fi
 fi
 
 echo "installed ${RULES_FILE}"
