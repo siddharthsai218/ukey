@@ -51,24 +51,28 @@ An open-source authenticator: a Python daemon creates a USB-style HID security k
 
 ## Quickstart
 
-The verified path is a Fedora machine with `/dev/uhid`, Python 3.10–3.12, and libfido2 installed.
+Run these commands in a Fedora Workstation login session, as the user who will use uKey. Keep the checkout in its installation directory. The command links and systemd user unit refer to that directory.
 
 ```bash
-git clone https://github.com/siddharthsai218/ukey.git
-cd ukey
 ./install.sh
-```
-
-`install.sh` asks for `sudo` to install the udev rule. It creates a Python virtual environment and a systemd **user** service, then starts it with safe defaults: signer bridge on `127.0.0.1:8443`, wireless off, auto-lock off.
-
-Verify that the kernel sees the token:
-
-```bash
+ukey --help
+ukey status
+ukey doctor
 fido2-token -L
-fido2-token -I /dev/hidraw6   # use the node printed by -L
 ```
 
-Expected: a hidraw node and `FIDO_2_0` / `ES256` details. The node number is assigned by the kernel and may differ.
+The installer uses sudo for the system packages and device permissions. It starts the daemon under your login account and checks that the local hub and the uKey device are reachable. The installed Phase 1 service uses the USB loopback bridge. An upgrade preserves your stored wireless preference, signing pause, auto-lock setting and credentials. The phone can be disconnected during the device check.
+
+In a new terminal, either `ukey` or `ukeyctl` opens the terminal controls. If Fedora cannot find the commands, run `./install.sh --cli-only` and follow the printed PATH instruction. From the checkout, `./scripts/ukey status` also works.
+
+| What you see | What to check |
+|---|---|
+| Service inactive | Run `systemctl --user start ukey.service`, then `ukey status`. If startup fails, read `ukey logs`. |
+| Cannot connect to the user bus | Run the command from a terminal in your Fedora login session. |
+| No virtual security key | Run `ukey doctor`. Check the UHID device permissions, then use the actual node printed by `fido2-token -L` with `fido2-token -I /dev/hidrawN`. |
+| Hub unreachable | Run `ukey logs` and check for a port conflict on loopback port 8444. Use `ukey status` from the terminal. |
+
+**Phase 1 acceptance on Fedora.** Run the commands above in a fresh test account. Confirm that `doctor` reports an active service, a reachable local hub and a uKey node visible to libfido2. In a disposable existing installation, record the saved config and credential and pairing file hashes, run the installer again, and compare them before connecting a phone. Confirm the saved signing and lock settings still match. In the test account, stop the service, check the recovery hint from `ukey status`, restart it, and repeat `ukey doctor`. The live upgrade check needs the Fedora kernel device and systemd user session.
 
 ### Other distributions
 
@@ -96,7 +100,7 @@ Enter the one-time 6-digit PIN shown by `ukeyctl pair` in the app. Pairing retur
 ./scripts/ukeyctl web           # http://127.0.0.1:8444
 ```
 
-The dashboard and CLI bind to loopback. They can toggle biometric interception, show a pairing PIN, list/revoke devices, and inspect daemon status.
+The loopback dashboard shows the daemon state and paired devices. Run `ukey pair` in the terminal to view a pairing PIN.
 
 ---
 
