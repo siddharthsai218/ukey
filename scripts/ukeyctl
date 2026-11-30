@@ -174,7 +174,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
         pin = mgr.get_or_create_pin(force_new=force_new)
 
     cfg = ukey_config.load_config()
-    lan_ip = _get_lan_ip() if cfg.wireless else "127.0.0.1"
+    live = _api_call("/api/status") or {}
+    lan_ip = live.get("lan_ip", "127.0.0.1")
     port = cfg.port
 
     print("┌────────────────────────────────────────────────────────────┐")

@@ -5,8 +5,7 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/share/ukey
-ExecStart=%h/.local/share/ukey/.venv/bin/python %h/.local/share/ukey/daemon/ukey_daemon.py
+ExecStart=:"%h/.local/share/ukey/.venv/bin/python" "%h/.local/share/ukey/daemon/ukey_daemon.py" --no-wireless --config "%h/.config/ukey/config.json"
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=3
