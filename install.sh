@@ -18,7 +18,37 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-CONFIG_PATH="${UKEY_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ukey/config.json}"
+# A CLI-only install is sufficient on a laptop that already runs the daemon.
+install_commands() {
+    local bin_dir="${UKEY_BIN_DIR:-$HOME/.local/bin}" name target
+    mkdir -p "$bin_dir"
+    for name in ukey ukeyctl; do
+        target="$bin_dir/$name"
+        if [[ -e "$target" || -L "$target" ]]; then
+            if [[ ! -L "$target" || "$(readlink -f -- "$target")" != "$(readlink -f -- "$SCRIPT_DIR/scripts/$name")" ]]; then
+                echo "Existing command at $target. Move it aside before installing uKey." >&2
+                return 1
+            fi
+        else
+            ln -s "$SCRIPT_DIR/scripts/$name" "$target"
+        fi
+    done
+    echo "Installed ukey and ukeyctl in $bin_dir"
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) printf 'For this shell run: export PATH=%q:"$PATH"\n' "$bin_dir"
+           echo "Add the same export to your shell profile for future terminals." ;;
+    esac
+}
+
+case "${1:-}" in
+    --cli-only) install_commands; exit ;;
+    -h|--help) echo "Usage: ./install.sh [--cli-only]"; exit ;;
+    "") ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
+CONFIG_PATH="${UKEY_CONFIG:-$HOME/.config/ukey/config.json}"
 export UKEY_CONFIG="$CONFIG_PATH"
 
 echo -e "${CYAN}========================================================================${NC}"
@@ -93,9 +123,9 @@ echo -e "\n${CYAN}[3/5] Verifying Python virtual environment...${NC}"
 if [[ ! -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
     echo -e "${YELLOW}Creating virtual environment...${NC}"
     python3 -m venv "$SCRIPT_DIR/.venv"
-    "$SCRIPT_DIR/.venv/bin/pip" install --upgrade pip
-    "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt"
 fi
+"$SCRIPT_DIR/.venv/bin/python" -m pip install -r "$SCRIPT_DIR/requirements.txt"
+install_commands
 echo -e "${GREEN}✓ Python virtual environment ready.${NC}"
 
 # Step 4: Install the user service and safe default configuration
@@ -131,12 +161,6 @@ fi
 echo -e "\n${GREEN}========================================================================${NC}"
 echo -e "${BOLD}${GREEN}Installation complete!${NC}"
 echo -e "${GREEN}========================================================================${NC}"
-echo -e "• Dashboard: ${BOLD}${CYAN}http://127.0.0.1:8444${NC}"
-echo -e "• Terminal UI: ${CYAN}ukeyctl menu${NC}"
-echo -e "• Safe defaults: Auto-lock ${BOLD}disabled${NC}, loopback ${CYAN}127.0.0.1:8443${NC}"
-echo -e "• Opt in to Wi-Fi: ${CYAN}ukeyctl config set wireless true${NC}"
-echo -e "• Opt in to auto-lock: ${CYAN}ukeyctl config set auto_lock true${NC}"
-echo -e "• Roadmap, not working: PAM/CTAP1 (CTAPHID_MSG returns 6d 00)"
-echo -e "• Roadmap, untested: SSH ${CYAN}ecdsa-sk${NC} end-to-end"
-echo -e "• Apply changes: ${CYAN}systemctl --user restart ukey${NC}"
-echo -e "• Status: ${CYAN}ukeyctl status${NC}\n"
+echo "Open the laptop hub with ukey hub."
+echo "For terminal controls run ukey, or ukey --help to list commands."
+echo "For diagnostics run ukey doctor."
