@@ -391,14 +391,12 @@ class UKeyWebServer:
         self,
         get_status_fn: Callable[[], dict[str, Any]],
         set_enabled_fn: Callable[[bool], None],
-        generate_pin_fn: Callable[[], str],
         revoke_device_fn: Callable[[str], bool],
         host: str = "127.0.0.1",
         port: int = 8444,
     ) -> None:
         self.get_status_payload = get_status_fn
         self.set_enabled = set_enabled_fn
-        self.generate_new_pin = generate_pin_fn
         self.revoke_device = revoke_device_fn
         self.host = host
         self.port = port

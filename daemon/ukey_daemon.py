@@ -1161,7 +1161,6 @@ class UKeyDaemon:
         self.web_server = UKeyWebServer(
             get_status_fn=self._get_web_status,
             set_enabled_fn=self._set_web_enabled,
-            generate_pin_fn=self.pairing_manager.get_or_create_pin,
             revoke_device_fn=self.pairing_manager.revoke_device,
             host="127.0.0.1",
             port=8444,
