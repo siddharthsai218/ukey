@@ -59,7 +59,9 @@ def find_hidraw(device_name: str) -> str | None:
             continue
         for line in uevent.splitlines():
             if line.startswith("HID_NAME=") and line.split("=", 1)[1] == device_name:
-                return f"/dev/{entry.name}"
+                node = Path("/dev") / entry.name
+                if node.is_char_device():
+                    return str(node)
     return None
 
 
@@ -404,6 +406,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             check("local hub reachable", isinstance(payload, dict) and payload.get("device_name") == config.device_name,
                   "127.0.0.1:8444; check ukey logs for a port conflict")
         print(f"[info] saved config: {json.dumps(config.to_dict(), sort_keys=True)}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        check("device diagnostics", False, str(exc))
     except ukey_config.ConfigError as exc:
         check("config file valid", False, str(exc))
 
