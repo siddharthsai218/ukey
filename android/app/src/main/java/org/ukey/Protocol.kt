@@ -15,6 +15,9 @@ data class SignerRequest(
     val clientHash: ByteArray?,
     val credId: ByteArray?,
     val digest: ByteArray?,
+    val authData: ByteArray?,
+    val aaguid: ByteArray?,
+    val counter: Long?,
 ) {
     val taskId: Long
         get() = id.toLong()
@@ -50,24 +53,22 @@ object Protocol {
         }
 
         val rpId = parseRpId(json)
-        val clientHash = json.opt("client_hash")?.let { parseHex(it, "client_hash", 32) }
-
-        val credId = when (action) {
-            "make_credential" -> json.opt("cred_id")?.let { parseHex(it, "cred_id", 32) }
-            "get_assertion", "attest" ->
-                parseHex(requireField(json, "cred_id"), "cred_id", 32)
-            else -> null
+        if (action !in setOf("make_credential", "get_assertion")) {
+            throw ProtocolException("unsupported_action")
         }
-        val digest = when (action) {
-            "get_assertion", "attest" ->
-                parseHex(requireField(json, "digest"), "digest", 32)
-            else -> json.opt("digest")?.let { parseHex(it, "digest", 32) }
-        }
-
-        if (action == "make_credential" && clientHash == null) {
-            throw ProtocolException("invalid_request: client_hash is required")
-        }
-
+        val clientHash = parseHex(requireField(json, "client_hash"), "client_hash", 32)
+        val enrolling = action == "make_credential"
+        val credId = if (enrolling) null else parseHex(requireField(json, "cred_id"), "cred_id", 32)
+        val digest = if (enrolling) null else parseHex(requireField(json, "digest"), "digest", 32)
+        val authData = if (enrolling) null else parseHex(requireField(json, "auth_data"), "auth_data", 37)
+        val aaguid = if (enrolling) parseHex(requireField(json, "aaguid"), "aaguid", 16) else null
+        val counter = if (enrolling) {
+            val n = requireField(json, "sign_count")
+            if ((n !is Int && n !is Long) || (n as Number).toLong() !in 0..0xffffffffL) {
+                throw ProtocolException("invalid_request: invalid counter")
+            }
+            n.toLong()
+        } else null
         return SignerRequest(
             id = id,
             action = action,
@@ -75,12 +76,17 @@ object Protocol {
             clientHash = clientHash,
             credId = credId,
             digest = digest,
+            authData = authData,
+            aaguid = aaguid,
+            counter = counter,
         )
     }
 
-    fun credentialResponse(id: Number, info: CredentialInfo): String =
+    fun credentialResponse(id: Number, info: CredentialInfo, sig: ByteArray): String =
         JSONObject()
             .put("id", id)
+            .put("verified", true)
+            .put("raw_sig", Hex.encode(sig))
             .put("pub_key_x", Hex.encode(info.x))
             .put("pub_key_y", Hex.encode(info.y))
             .put("cred_id", Hex.encode(info.credId))
@@ -90,6 +96,7 @@ object Protocol {
         require(rawSignature.size == 64) { "raw signature must be 64 bytes" }
         return JSONObject()
             .put("id", id)
+            .put("verified", true)
             .put("raw_sig", Hex.encode(rawSignature))
             .toString()
     }
@@ -173,7 +180,7 @@ object Protocol {
         if (value.toByteArray(Charsets.UTF_8).size > MAX_RP_ID_BYTES) {
             throw ProtocolException("invalid_request: rp_id is longer than 255 bytes")
         }
-        if (value.any { it.code < 0x20 || it.code == 0x7f }) {
+        if (value.any { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }) {
             throw ProtocolException("invalid_request: rp_id contains control characters")
         }
         return value

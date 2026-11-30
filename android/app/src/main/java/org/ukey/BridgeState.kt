@@ -26,7 +26,8 @@ data class ConnectionSnapshot(
 
 enum class AuthKind {
     ASSERTION,
-    ATTESTATION,
+    REGISTRATION,
+    LINK_LEGACY,
 }
 
 /**

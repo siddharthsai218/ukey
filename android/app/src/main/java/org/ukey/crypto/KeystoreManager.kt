@@ -32,6 +32,7 @@ data class CredentialInfo(
 data class PreparedSignature(
     val signature: Signature,
     val alias: String,
+    val needsLegacyBinding: Boolean,
 )
 
 /**
@@ -44,6 +45,7 @@ data class PreparedSignature(
  */
 class KeystoreManager(context: Context) {
     private val appContext = context.applicationContext
+    private val bindings = context.getSharedPreferences("credential_bindings", Context.MODE_PRIVATE)
     private val keyStore: KeyStore
 
     init {
@@ -61,11 +63,15 @@ class KeystoreManager(context: Context) {
         }
 
         val uuid = UUID.randomUUID()
-        val alias = EcUtil.alias(uuid)
+        val id = EcUtil.credentialId(rpId, uuid)
+        val alias = "ukey_bound_" + Hex.encode(id)
         if (keyStore.containsAlias(alias)) {
             throw CredentialException("credential_alias_collision: retry registration")
         }
 
+        if (!bindings.edit().putBoolean("pending:$alias", true).commit()) {
+            throw CredentialException("storage_error: cannot stage credential")
+        }
         val securityLevel = try {
             generateWithStrongBoxFallback(alias)
         } catch (exc: CredentialException) {
@@ -90,7 +96,7 @@ class KeystoreManager(context: Context) {
         }
 
         return CredentialInfo(
-            credId = EcUtil.credentialId(rpId, uuid),
+            credId = id,
             x = EcUtil.coordinate32(publicKey.w.affineX),
             y = EcUtil.coordinate32(publicKey.w.affineY),
             alias = alias,
@@ -121,7 +127,11 @@ class KeystoreManager(context: Context) {
         val uuid = EcUtil.uuidFromBytes(
             credId.copyOfRange(EcUtil.RP_HASH_BYTES, EcUtil.CREDENTIAL_ID_BYTES),
         )
-        val alias = EcUtil.alias(uuid)
+        val bound = "ukey_bound_" + Hex.encode(credId)
+        val alias = if (keyStore.containsAlias(bound)) bound else EcUtil.alias(uuid)
+        val legacyRp = bindings.getString(alias, null)
+        if (legacyRp != null && legacyRp != rpId) throw CredentialException("credential_rp_mismatch")
+
         if (!keyStore.containsAlias(alias)) {
             throw CredentialException("unknown_credential: no hardware key for credential")
         }
@@ -152,7 +162,25 @@ class KeystoreManager(context: Context) {
             throw CredentialException("keystore_sign_init_failed: ${exc.message}", exc)
         }
 
-        return PreparedSignature(signature = signature, alias = alias)
+        return PreparedSignature(signature, alias, alias != bound && legacyRp == null)
+    }
+
+    fun linkLegacy(alias: String, rpId: String) {
+        if (!bindings.edit().putString(alias, rpId).commit()) throw CredentialException("storage_error")
+    }
+
+    fun commitNew(alias: String) {
+        if (!bindings.edit().remove("pending:$alias").commit()) throw CredentialException("storage_error")
+    }
+
+    fun discardNew(alias: String) {
+        deleteAlias(alias)
+        bindings.edit().remove("pending:$alias").commit()
+    }
+
+    fun cleanInterruptedEnrollments() {
+        bindings.all.keys.filter { it.startsWith("pending:ukey_bound_") }
+            .forEach { discardNew(it.removePrefix("pending:")) }
     }
 
     private fun generateWithStrongBoxFallback(alias: String): String {

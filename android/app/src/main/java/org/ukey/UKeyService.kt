@@ -22,6 +22,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.ukey.crypto.CredentialException
+import org.ukey.crypto.Ceremony
 import org.ukey.crypto.Hex
 import org.ukey.crypto.KeystoreManager
 import org.ukey.net.DaemonClient
@@ -49,9 +50,12 @@ class UKeyService : Service() {
     private var currentHost = DEFAULT_HOST
     private var currentPort = DEFAULT_PORT
 
+
+
     override fun onCreate() {
         super.onCreate()
         keystore = KeystoreManager(applicationContext)
+        keystore.cleanInterruptedEnrollments()
         createNotificationChannels()
         startForegroundInternal(
             ConnectionSnapshot(
@@ -214,100 +218,65 @@ class UKeyService : Service() {
             return
         }
 
+        var newInfo: org.ukey.crypto.CredentialInfo? = null
+        val label = when {
+            request.action == "make_credential" -> "Register key"
+            request.rpId.startsWith("ssh:") -> "SSH authentication"
+            else -> "Sign in"
+        }
         try {
-            when (request.action) {
-                "make_credential" -> handleMakeCredential(request, wire)
-                "get_assertion" -> handleAuthorization(request, AuthKind.ASSERTION, wire)
-                "attest" -> handleAuthorization(request, AuthKind.ATTESTATION, wire)
-                else -> throw ProtocolException("unsupported_action: ${request.action}")
+            requireStrongBiometric()
+            val challenge = requireNotNull(request.clientHash)
+            val enrolling = request.action == "make_credential"
+            val info = if (enrolling) keystore.createCredential(request.rpId) else null
+            newInfo = info
+            val id = info?.credId ?: requireNotNull(request.credId)
+            val digest = if (info != null) {
+                Ceremony.digest(Ceremony.enrollment(request.rpId, requireNotNull(request.counter),
+                    requireNotNull(request.aaguid), id, info.x, info.y), challenge)
+            } else {
+                Ceremony.verifyAssertion(request.rpId, requireNotNull(request.authData), challenge, requireNotNull(request.digest))
+            }
+            val prepared = keystore.prepareSignature(request.rpId, id, digest)
+            val kind = when {
+                enrolling -> AuthKind.REGISTRATION
+                prepared.needsLegacyBinding -> AuthKind.LINK_LEGACY
+                else -> AuthKind.ASSERTION
+            }
+            val outcome = BridgeState.awaitAuthorization(AuthChallenge(
+                promptIds.incrementAndGet(), kind, request.rpId, Hex.encode(id), prepared.signature,
+            ))
+            when (outcome) {
+                is AuthOutcome.Signed -> {
+                    require(outcome.rawSignature.size == 64)
+                    if (prepared.needsLegacyBinding) keystore.linkLegacy(prepared.alias, request.rpId)
+                    val response = if (info != null) {
+                        keystore.commitNew(info.alias)
+                        newInfo = null
+                        Protocol.credentialResponse(request.id, info, outcome.rawSignature)
+                    } else Protocol.signatureResponse(request.id, outcome.rawSignature)
+                    BridgeState.record(request.rpId, label, LogOutcome.SUCCESS, "Approved")
+                    wire.writeMessage(response)
+                }
+                AuthOutcome.Cancelled -> {
+                    BridgeState.record(request.rpId, label, LogOutcome.CANCELLED, "Denied")
+                    sendSafely(wire, Protocol.errorResponse(request.id, "user_cancelled"))
+                }
+                is AuthOutcome.Failure -> {
+                    BridgeState.record(request.rpId, label, LogOutcome.ERROR, outcome.message.substringBefore(':'))
+                    if (outcome.message !in INTERNAL_CANCEL_REASONS) {
+                        sendSafely(wire, Protocol.errorResponse(request.id, outcome.message))
+                    }
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exc: Exception) {
-            val message = Protocol.describeError(exc)
-            Log.w(TAG, "${request.action} failed: $message")
-            BridgeState.record(
-                rpId = request.rpId,
-                action = request.actionLabel,
-                outcome = LogOutcome.ERROR,
-                detail = message,
-            )
-            sendSafely(wire, Protocol.errorResponse(request.id, message))
-        }
-    }
-
-    private fun handleMakeCredential(request: SignerRequest, wire: JsonWire) {
-        requireStrongBiometric()
-        val info = keystore.createCredential(request.rpId)
-        Log.i(TAG, "created ${info.securityLevel} credential for ${request.rpId}")
-        BridgeState.record(
-            rpId = request.rpId,
-            action = request.actionLabel,
-            outcome = LogOutcome.SUCCESS,
-            detail = "Credential created (${info.securityLevel})",
-        )
-        wire.writeMessage(Protocol.credentialResponse(request.id, info))
-    }
-
-    private suspend fun handleAuthorization(
-        request: SignerRequest,
-        kind: AuthKind,
-        wire: JsonWire,
-    ) {
-        requireStrongBiometric()
-        val credId = request.credId
-            ?: throw ProtocolException("invalid_request: cred_id is required")
-        val digest = request.digest
-            ?: throw ProtocolException("invalid_request: digest is required")
-
-        val prepared = keystore.prepareSignature(request.rpId, credId, digest)
-        val challenge = AuthChallenge(
-            taskId = request.taskId,
-            kind = kind,
-            rpId = request.rpId,
-            credentialIdHex = Hex.encode(credId),
-            signature = prepared.signature,
-        )
-        val outcome = BridgeState.awaitAuthorization(challenge)
-
-        when (outcome) {
-            is AuthOutcome.Signed -> {
-                if (outcome.rawSignature.size != 64) {
-                    throw CredentialException("signature_error: expected 64 raw bytes")
-                }
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.SUCCESS,
-                    detail = "Authorized",
-                )
-                wire.writeMessage(Protocol.signatureResponse(request.id, outcome.rawSignature))
-            }
-
-            AuthOutcome.Cancelled -> {
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.CANCELLED,
-                    detail = "User cancelled",
-                )
-                wire.writeMessage(Protocol.errorResponse(request.id, "user_cancelled"))
-            }
-
-            is AuthOutcome.Failure -> {
-                // These are connection-lifecycle races, not user-visible
-                // failures. The daemon has already gone away.
-                if (outcome.message in INTERNAL_CANCEL_REASONS) {
-                    return
-                }
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.ERROR,
-                    detail = outcome.message,
-                )
-                wire.writeMessage(Protocol.errorResponse(request.id, outcome.message))
-            }
+            val category = Protocol.describeError(exc).substringBefore(':')
+            BridgeState.record(request.rpId, label, LogOutcome.ERROR, "Failed")
+            sendSafely(wire, Protocol.errorResponse(request.id, category))
+        } finally {
+            newInfo?.let { keystore.discardNew(it.alias) }
         }
     }
 
@@ -485,6 +454,7 @@ class UKeyService : Service() {
     }
 
     companion object {
+        private val promptIds = java.util.concurrent.atomic.AtomicLong()
         private const val TAG = "UKeyService"
 
         const val PREFS_NAME = "ukey_bridge"

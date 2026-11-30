@@ -355,8 +355,10 @@ class MainActivity : AppCompatActivity() {
                     result: BiometricPrompt.AuthenticationResult,
                 ) {
                     val outcome = try {
+                        check(BridgeState.pending.value === challenge)
                         val signature = result.cryptoObject?.signature
                             ?: throw IllegalStateException("biometric result has no signature")
+                        check(signature === challenge.signature)
                         AuthOutcome.Signed(DerUtils.derToRaw(signature.sign()))
                     } catch (exc: Exception) {
                         AuthOutcome.Failure(
@@ -385,9 +387,13 @@ class MainActivity : AppCompatActivity() {
         )
 
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(getString(R.string.biometric_title))
+            .setTitle(when (challenge.kind) {
+                AuthKind.REGISTRATION -> "Create security key"
+                AuthKind.LINK_LEGACY -> "Link existing key to this service"
+                AuthKind.ASSERTION -> if (challenge.rpId.startsWith("ssh:")) "Approve SSH authentication" else "Approve sign-in"
+            })
             .setSubtitle(getString(R.string.biometric_subtitle, challenge.rpId))
-            .setDescription(getString(R.string.biometric_description))
+            .setDescription(if (challenge.kind == AuthKind.LINK_LEGACY) "Confirm this is the original service for the existing key." else "Use your biometric to approve this request.")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText(getString(R.string.biometric_cancel))
             .build()
