@@ -18,8 +18,15 @@ if [[ ${EUID} -ne 0 ]]; then
 fi
 
 # Ensure kernel module is loaded and persists across reboots
-modprobe uhid || true
-echo "uhid" > /etc/modules-load.d/uhid.conf 2>/dev/null || true
+if [[ ! -c /dev/uhid ]]; then
+    modprobe uhid
+    udevadm settle
+    if [[ ! -c /dev/uhid ]]; then
+        echo "The kernel did not expose /dev/uhid. Check CONFIG_UHID on the Fedora host." >&2
+        exit 1
+    fi
+fi
+echo "uhid" > /etc/modules-load.d/uhid.conf
 
 cat > "${RULES_FILE}" <<'EOF'
 # uKey virtual FIDO2 authenticator
@@ -40,7 +47,10 @@ udevadm settle || true
 # Grant immediate ACL access to the running user
 ACTUAL_USER="${SUDO_USER:-$USER}"
 if [[ -n "$ACTUAL_USER" && -e /dev/uhid ]]; then
-    setfacl -m u:"$ACTUAL_USER":rw /dev/uhid 2>/dev/null || chmod 0666 /dev/uhid 2>/dev/null || true
+    if ! setfacl -m u:"$ACTUAL_USER":rw /dev/uhid 2>/dev/null; then
+        echo "ERROR: setfacl failed on /dev/uhid. Ensure the 'acl' package is installed." >&2
+        exit 1
+    fi
 fi
 
 echo "installed ${RULES_FILE}"

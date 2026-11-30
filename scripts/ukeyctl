@@ -59,7 +59,9 @@ def find_hidraw(device_name: str) -> str | None:
             continue
         for line in uevent.splitlines():
             if line.startswith("HID_NAME=") and line.split("=", 1)[1] == device_name:
-                return f"/dev/{entry.name}"
+                node = Path("/dev") / entry.name
+                if node.is_char_device():
+                    return str(node)
     return None
 
 
@@ -84,9 +86,24 @@ def cmd_status(_args: argparse.Namespace) -> int:
     except ukey_config.ConfigError as exc:
         print(f"ukeyctl: {exc}", file=sys.stderr)
         return 2
-    print(f"service: {_service_state()}")
-    print(f"hidraw:  {find_hidraw(config.device_name) or 'not found'}")
-    print("config:")
+    state = _service_state()
+    print(f"service: {state}")
+    node = find_hidraw(config.device_name)
+    print(f"hidraw:  {node or 'not found'}")
+    if state == "active":
+        live = _api_call("/api/status")
+        if isinstance(live, dict) and "enabled" in live:
+            print("signing:", "enabled" if live["enabled"] else "paused")
+            print("phone:  ", live.get("peer_device_name") if live.get("connected") else "disconnected")
+        else:
+            print("Hub unavailable on port 8444. Run ukey logs for the startup error.")
+        if not node:
+            print("Run ukey doctor to check the UHID driver and device permissions.")
+    elif state in ("inactive", "failed", "deactivating"):
+        print("Start the service with systemctl --user start ukey.service. See ukey logs if startup fails.")
+    else:
+        print("Run systemctl --user status ukey.service from your Fedora login session.")
+    print("saved config:")
     print(json.dumps(config.to_dict(), indent=2, sort_keys=True))
     return 0
 
@@ -99,7 +116,8 @@ def _api_call(endpoint: str, method: str = "GET", data: dict | None = None) -> d
         req.add_header("Content-Type", "application/json")
         req.data = body
     try:
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=1.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
@@ -158,7 +176,8 @@ def cmd_pair(args: argparse.Namespace) -> int:
         pin = mgr.get_or_create_pin(force_new=force_new)
 
     cfg = ukey_config.load_config()
-    lan_ip = _get_lan_ip() if cfg.wireless else "127.0.0.1"
+    live = _api_call("/api/status") or {}
+    lan_ip = live.get("lan_ip", "127.0.0.1")
     port = cfg.port
 
     print("┌────────────────────────────────────────────────────────────┐")
@@ -231,7 +250,6 @@ def cmd_menu(_args: argparse.Namespace) -> int:
         is_active = api_data.get("enabled", cfg.enabled) if api_data else cfg.enabled
         is_conn = api_data.get("connected", False) if api_data else False
         peer = api_data.get("peer_ip", "") if api_data else ""
-        pin = api_data.get("active_pin", mgr.get_or_create_pin()) if api_data else mgr.get_or_create_pin()
         paired_count = len(api_data.get("paired_devices", [])) if api_data else mgr.paired_count
         service_st = _service_state()
         hid = find_hidraw(cfg.device_name) or "Not created"
@@ -247,7 +265,6 @@ def cmd_menu(_args: argparse.Namespace) -> int:
         print(f"║  Daemon Service:         {service_st:<44}║")
         print(f"║  Phone Connection:       {conn_str:<44}║")
         print(f"║  Virtual HID Node:       {hid:<44}║")
-        print(f"║  Active Pairing PIN:     {pin} (1-time use)                          ║")
         print(f"║  Paired Phones:          {paired_count} authorized                                ║")
         print("╠══════════════════════════════════════════════════════════════════════╣")
         print("║  [1] Turn ON biometric interception (Active)                         ║")
@@ -358,13 +375,14 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         check("cbor2 import", False, str(exc))
 
     uhid = Path("/dev/uhid")
-    check("/dev/uhid exists", uhid.exists(), str(uhid))
+    check("/dev/uhid exists", uhid.is_char_device(), "run sudo modprobe uhid if missing")
     if uhid.exists():
-        check("/dev/uhid readable and writable", os.access(uhid, os.R_OK | os.W_OK))
+        check("/dev/uhid readable and writable", os.access(uhid, os.R_OK | os.W_OK),
+              "rerun ./setup_udev.sh from the checkout if access is denied")
 
     for binary in ("fido2-token", "fido2-cred", "fido2-assert", "pamu2fcfg", "loginctl", "systemctl"):
         path = shutil.which(binary)
-        check(binary, path is not None, path or "not found", required=False)
+        check(binary, path is not None, path or "not found", required=binary in ("fido2-token", "systemctl"))
 
     try:
         config = ukey_config.load_config()
@@ -375,7 +393,21 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
             existing = existing.parent
         check("config directory writable", os.access(existing, os.W_OK), str(parent))
         check("config file valid", True, str(target))
-        print(f"[info] effective config: {json.dumps(config.to_dict(), sort_keys=True)}")
+        state = _service_state()
+        check("user service active", state == "active", f"{state}; see systemctl --user status ukey.service")
+        node = find_hidraw(config.device_name)
+        check("uKey hidraw device", bool(node), node or "start ukey.service and inspect ukey logs")
+        if node and shutil.which("fido2-token"):
+            listing = _run(["fido2-token", "-L"])
+            visible = any(line.partition(":")[0] == node for line in listing.stdout.splitlines())
+            check("libfido2 sees uKey", listing.returncode == 0 and visible, node)
+        if state == "active":
+            payload = _api_call("/api/status")
+            check("local hub reachable", isinstance(payload, dict) and payload.get("device_name") == config.device_name,
+                  "127.0.0.1:8444; check ukey logs for a port conflict")
+        print(f"[info] saved config: {json.dumps(config.to_dict(), sort_keys=True)}")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        check("device diagnostics", False, str(exc))
     except ukey_config.ConfigError as exc:
         check("config file valid", False, str(exc))
 
@@ -405,7 +437,7 @@ def cmd_logs(_args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="ukeyctl", description="Inspect and configure uKey")
+    parser = argparse.ArgumentParser(prog=Path(sys.argv[0]).name, description="Inspect and configure uKey")
     parser.add_argument("--version", action="version", version=f"ukeyctl {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=False)
 
@@ -431,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     dev_revoke.set_defaults(func=cmd_devices)
     devices_cmd.set_defaults(func=cmd_devices)
 
-    web_cmd = subparsers.add_parser("web", help="open web settings dashboard in browser")
+    web_cmd = subparsers.add_parser("hub", aliases=["web"], help="open web settings dashboard in browser")
     web_cmd.set_defaults(func=cmd_web)
 
     status = subparsers.add_parser("status", help="show service, hidraw node, and effective config")

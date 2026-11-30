@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -93,6 +94,20 @@ class TestPairingManager(unittest.TestCase):
         self.assertTrue(self.manager.revoke_device(dev_id))
         self.assertFalse(self.manager.verify_token(token))
         self.assertEqual(self.manager.paired_count, 0)
+
+    def test_lockout_persists_across_reloads(self) -> None:
+        valid_pin = self.manager.get_or_create_pin()
+        # 5 failed attempts trigger lockout
+        for _ in range(5):
+            self.assertIsNone(self.manager.pair_with_pin("000000", device_name="Attacker"))
+
+        # Re-instantiate PairingManager from the same file
+        reloaded = PairingManager(path=self.pairing_file)
+        self.assertEqual(reloaded._failed_pin_attempts, 5)
+        self.assertGreater(reloaded._pin_lockout_until, time.time())
+        # Even the original PIN or a new attempt must be rejected on the reloaded instance
+        self.assertIsNone(reloaded.pair_with_pin(valid_pin, device_name="Legit"))
+
 
 
 if __name__ == "__main__":

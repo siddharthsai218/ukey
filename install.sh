@@ -18,7 +18,41 @@ RED='\033[0;31m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-CONFIG_PATH="${UKEY_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ukey/config.json}"
+# A CLI-only install is sufficient on a laptop that already runs the daemon.
+install_commands() {
+    local bin_dir="${UKEY_BIN_DIR:-$HOME/.local/bin}" name target
+    mkdir -p "$bin_dir"
+    # Validate both destinations before changing either command.
+    for name in ukey ukeyctl; do
+        target="$bin_dir/$name"
+        if [[ -e "$target" || -L "$target" ]]; then
+            local old
+            old="$(readlink -f -- "$target" || true)"
+            if [[ ! -L "$target" || "$old" != */scripts/ukeyctl || ! -f "${old%/scripts/ukeyctl}/daemon/ukey_daemon.py" ]]; then
+                echo "Existing command at $target. Move it aside before installing uKey." >&2
+                return 1
+            fi
+        fi
+    done
+    for name in ukey ukeyctl; do
+        ln -sfnT -- "$SCRIPT_DIR/scripts/$name" "$bin_dir/$name"
+    done
+    echo "Installed ukey and ukeyctl in $bin_dir"
+    case ":$PATH:" in
+        *":$bin_dir:"*) ;;
+        *) printf 'For this shell run: export PATH=%q:"$PATH"\n' "$bin_dir"
+           echo "Add the same export to your shell profile for future terminals." ;;
+    esac
+}
+
+case "${1:-}" in
+    --cli-only) install_commands; exit ;;
+    -h|--help) echo "Usage: ./install.sh [--cli-only]"; exit ;;
+    "") ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
+CONFIG_PATH="${UKEY_CONFIG:-$HOME/.config/ukey/config.json}"
 export UKEY_CONFIG="$CONFIG_PATH"
 
 echo -e "${CYAN}========================================================================${NC}"
@@ -37,19 +71,13 @@ fi
 
 echo -e "Detected distribution: ${BOLD}${PRETTY_NAME:-$DISTRO}${NC}"
 
-# Step 1: Install kernel rules and permissions via sudo
-echo -e "\n${CYAN}[1/5] Configuring /dev/uhid kernel permissions...${NC}"
-sudo "$SCRIPT_DIR/setup_udev.sh"
-
-# Step 2: Ensure validation tools are present across distros
-echo -e "\n${CYAN}[2/5] Checking required system packages and tools...${NC}"
-
+# Install prerequisites before setup_udev.sh uses setfacl.
 install_distro_packages() {
     case "$DISTRO" in
         fedora|rhel|centos|almalinux|rocky)
-            if ! command -v fido2-token &>/dev/null; then
-                echo -e "${YELLOW}Installing fido2-tools via dnf...${NC}"
-                sudo dnf install -y fido2-tools python3-pip
+            if ! command -v fido2-token &>/dev/null || ! command -v setfacl &>/dev/null; then
+                echo -e "${YELLOW}Installing Fedora device tools...${NC}"
+                sudo dnf install -y fido2-tools python3-pip acl
             fi
             ;;
         ubuntu|debian|pop|linuxmint|elementary)
@@ -77,7 +105,7 @@ install_distro_packages() {
             elif [[ "${DISTRO_LIKE:-}" == *"arch"* ]]; then
                 sudo pacman -S --noconfirm --needed libfido2 python python-pip
             elif [[ "${DISTRO_LIKE:-}" == *"fedora"* || "${DISTRO_LIKE:-}" == *"rhel"* ]]; then
-                sudo dnf install -y fido2-tools python3-pip
+                sudo dnf install -y fido2-tools python3-pip acl
             else
                 echo -e "${YELLOW}Unrecognized distro family. Ensure python3-venv and fido2-tools are installed.${NC}"
             fi
@@ -87,15 +115,16 @@ install_distro_packages() {
 
 install_distro_packages
 echo -e "${GREEN}✓ System prerequisites checked.${NC}"
+sudo "$SCRIPT_DIR/setup_udev.sh"
 
 # Step 3: Verify Python virtual environment
 echo -e "\n${CYAN}[3/5] Verifying Python virtual environment...${NC}"
 if [[ ! -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
     echo -e "${YELLOW}Creating virtual environment...${NC}"
     python3 -m venv "$SCRIPT_DIR/.venv"
-    "$SCRIPT_DIR/.venv/bin/pip" install --upgrade pip
-    "$SCRIPT_DIR/.venv/bin/pip" install -r "$SCRIPT_DIR/requirements.txt"
 fi
+"$SCRIPT_DIR/.venv/bin/python" -m pip install -r "$SCRIPT_DIR/requirements.txt"
+install_commands
 echo -e "${GREEN}✓ Python virtual environment ready.${NC}"
 
 # Step 4: Install the user service and safe default configuration
@@ -103,40 +132,30 @@ echo -e "\n${CYAN}[4/5] Installing systemd user service...${NC}"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$SYSTEMD_USER_DIR"
 
-sed "s|%h/.local/share/ukey|$SCRIPT_DIR|g" \
-    "$SCRIPT_DIR/systemd/ukey.service" > "$SYSTEMD_USER_DIR/ukey.service"
+# Validate existing settings before replacing the unit or restarting the service.
+PYTHONPATH="$SCRIPT_DIR/daemon" "$SCRIPT_DIR/.venv/bin/python" -c 'import ukey_config; ukey_config.load_config(create=True)'
+"$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/scripts/install_user_unit.py" "$SYSTEMD_USER_DIR" "$CONFIG_PATH"
 
 systemctl --user daemon-reload
 systemctl --user enable ukey.service
 systemctl --user restart ukey.service
 
-if [[ ! -f "$CONFIG_PATH" ]]; then
-    "$SCRIPT_DIR/scripts/ukeyctl" config set auto_lock false >/dev/null
-    echo -e "${GREEN}✓ Wrote safe defaults to $CONFIG_PATH${NC}"
-else
-    echo -e "${GREEN}✓ Kept existing configuration at $CONFIG_PATH${NC}"
-fi
-
-echo -e "${GREEN}✓ systemd user service 'ukey.service' enabled and started.${NC}"
-
-# Step 5: Verify status
-echo -e "\n${CYAN}[5/5] Verifying service health...${NC}"
-sleep 1
-if systemctl --user is-active --quiet ukey.service; then
-    echo -e "${GREEN}✓ uKey is running.${NC}"
-else
-    echo -e "${YELLOW}Service is not active yet. Check: systemctl --user status ukey${NC}"
-fi
+# The service can be active before udev finishes creating its hidraw node.
+for attempt in {1..12}; do
+    if "$SCRIPT_DIR/scripts/ukey" doctor >/dev/null; then
+        break
+    fi
+    if [[ "$attempt" == 12 ]] || systemctl --user is-failed --quiet ukey.service; then
+        "$SCRIPT_DIR/scripts/ukey" doctor || true
+        echo "Installation incomplete. Inspect ukey logs and systemctl --user status ukey.service." >&2
+        exit 1
+    fi
+    sleep 1
+done
 
 echo -e "\n${GREEN}========================================================================${NC}"
 echo -e "${BOLD}${GREEN}Installation complete!${NC}"
 echo -e "${GREEN}========================================================================${NC}"
-echo -e "• Dashboard: ${BOLD}${CYAN}http://127.0.0.1:8444${NC}"
-echo -e "• Terminal UI: ${CYAN}ukeyctl menu${NC}"
-echo -e "• Safe defaults: Auto-lock ${BOLD}disabled${NC}, loopback ${CYAN}127.0.0.1:8443${NC}"
-echo -e "• Opt in to Wi-Fi: ${CYAN}ukeyctl config set wireless true${NC}"
-echo -e "• Opt in to auto-lock: ${CYAN}ukeyctl config set auto_lock true${NC}"
-echo -e "• Roadmap, not working: PAM/CTAP1 (CTAPHID_MSG returns 6d 00)"
-echo -e "• Roadmap, untested: SSH ${CYAN}ecdsa-sk${NC} end-to-end"
-echo -e "• Apply changes: ${CYAN}systemctl --user restart ukey${NC}"
-echo -e "• Status: ${CYAN}ukeyctl status${NC}\n"
+echo "Open the laptop hub with ukey hub."
+echo "For terminal controls run ukey, or ukey --help to list commands."
+echo "For diagnostics run ukey doctor."

@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "phase-1/fedora-install"]
   pull_request:
 
 jobs:
