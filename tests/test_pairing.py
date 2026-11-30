@@ -25,8 +25,7 @@ class TestPairingManager(unittest.TestCase):
 
     def test_pin_generation_and_persistence(self) -> None:
         pin = self.manager.get_or_create_pin()
-        self.assertEqual(len(pin), 6)
-        self.assertTrue(pin.isdigit())
+        self.assertRegex(pin, r"^[0-9a-f]{32}$")
 
         # Calling again should return the same active PIN
         pin2 = self.manager.get_or_create_pin()
@@ -34,7 +33,7 @@ class TestPairingManager(unittest.TestCase):
 
         # Force new PIN
         pin3 = self.manager.get_or_create_pin(force_new=True)
-        self.assertEqual(len(pin3), 6)
+        self.assertNotEqual(pin3, pin)
 
     def test_successful_pairing_flow(self) -> None:
         pin = self.manager.get_or_create_pin()
@@ -64,6 +63,23 @@ class TestPairingManager(unittest.TestCase):
         self.assertIsNone(self.manager.pair_with_pin("999999", device_name="Attacker"))
         # Even the original valid PIN must now be rejected during lockout
         self.assertIsNone(self.manager.pair_with_pin(valid_pin, device_name="Legit Device"))
+
+    def test_expired_invitation(self) -> None:
+        pin = self.manager.get_or_create_pin()
+        self.manager._pin_created_at -= 900
+        self.assertIsNone(self.manager.pair_with_pin(pin))
+
+    def test_legacy_tokens_are_retired(self) -> None:
+        import json
+        old_pin = self.manager.get_or_create_pin()
+        old_token = self.manager.pair_with_pin(old_pin)
+        state = json.loads(self.pairing_file.read_text())
+        del state["version"]
+        self.pairing_file.write_text(json.dumps(state))
+        upgraded = PairingManager(path=self.pairing_file)
+        self.assertFalse(upgraded.verify_token(old_token))
+        self.assertEqual(upgraded.list_devices(), [])
+        self.assertEqual(json.loads(self.pairing_file.read_text())["version"], 2)
 
     def test_unknown_token_rejection(self) -> None:
         self.assertFalse(self.manager.verify_token("deadbeef" * 8))
