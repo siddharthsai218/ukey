@@ -14,6 +14,8 @@ import struct
 import sys
 import time
 import unittest
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 import cbor2
@@ -75,20 +77,17 @@ class FakeSigner:
             private, public = mock_signer.generate_key()
             cred_id = b"\x11" * 16
             self.keys[cred_id.hex()] = (private, public, payload["rp_id"])
-            return {
-                "pub_key_x": public[0].to_bytes(32, "big").hex(),
-                "pub_key_y": public[1].to_bytes(32, "big").hex(),
-                "cred_id": cred_id.hex(),
-            }
-        if payload["action"] == "attest":
-            private, public, _rp_id = self.keys[payload["cred_id"]]
-            signature = mock_signer.sign_digest(private, bytes.fromhex(payload["digest"]))
-            return {"raw_sig": signature.hex()}
+            x, y = (value.to_bytes(32, "big") for value in public)
+            auth = daemon_mod.registration_data(payload["rp_id"], payload["sign_count"],
+                bytes.fromhex(payload["aaguid"]), cred_id, x, y)
+            sig = mock_signer.sign_digest(private, hashlib.sha256(auth + bytes.fromhex(payload["client_hash"])).digest())
+            return {"cred_id": cred_id.hex(), "pub_key_x": x.hex(), "pub_key_y": y.hex(),
+                    "verified": True, "raw_sig": sig.hex()}
         if payload["action"] == "get_assertion":
             private, public, rp_id = self.keys[payload["cred_id"]]
             assert rp_id == payload["rp_id"]
             signature = mock_signer.sign_digest(private, bytes.fromhex(payload["digest"]))
-            return {"raw_sig": signature.hex()}
+            return {"verified": True, "raw_sig": signature.hex()}
         raise AssertionError(payload["action"])
 
 
@@ -120,6 +119,12 @@ def decode_reports(reports: list[bytes]) -> tuple[int, int, bytes]:
 
 class CtapTests(unittest.TestCase):
     def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        isolate = patch.dict("os.environ", {"UKEY_CONFIG": directory.name + "/config.json",
+                                             "UKEY_PAIRING_PATH": directory.name + "/pairing.json"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
         self.signer = FakeSigner()
         self.engine = daemon_mod.Ctap2Engine(self.signer)
         self.cancel = daemon_mod.threading.Event()
@@ -225,6 +230,25 @@ class CtapTests(unittest.TestCase):
         self.assertEqual(result[1], "none")
         self.assertEqual(result[3], {})
 
+    def test_unverified_enrollment_leaves_no_credential(self) -> None:
+        for mode in ("self", "none"):
+            self.engine.attestation = mode
+            original = self.signer.request
+            for field, replacement in (("verified", False), ("raw_sig", "00" * 64)):
+                def invalid(*args):
+                    return {**original(*args), field: replacement}
+                with patch.object(self.signer, "request", side_effect=invalid):
+                    response = self.engine.handle(b"\x01" + cbor2.dumps(self.make_request()), self.cancel, lambda: None)
+                self.assertNotEqual(response[0], daemon_mod.CTAP2_OK)
+                self.assertEqual(self.engine.credentials, {})
+
+    def test_missing_allow_list_and_paused_registration(self) -> None:
+        self.call(daemon_mod.CTAP2_CMD_MAKE_CREDENTIAL, self.make_request())
+        response = self.engine.handle(b"\x02" + cbor2.dumps({1:"example.com", 2:b"h"*32}), self.cancel, lambda: None)
+        self.assertEqual(response, b"\x2e")
+        self.engine.is_enabled = lambda: False
+        self.assertEqual(self.engine.handle(b"\x01" + cbor2.dumps(self.make_request()), self.cancel, lambda: None), b"\x27")
+
     def test_sign_count_persists_across_reloads(self) -> None:
         import os
         import tempfile
@@ -248,6 +272,12 @@ class CtapTests(unittest.TestCase):
 
 class CtaphidTests(unittest.TestCase):
     def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        isolate = patch.dict("os.environ", {"UKEY_CONFIG": directory.name + "/config.json",
+                                             "UKEY_PAIRING_PATH": directory.name + "/pairing.json"})
+        isolate.start()
+        self.addCleanup(isolate.stop)
         args = argparse.Namespace(
             uhid="/dev/uhid",
             device_name="uKey FIDO2 Authenticator",

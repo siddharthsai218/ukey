@@ -37,6 +37,8 @@ import threading
 import time
 from typing import Any, Optional
 
+from ukey_es256 import registration_data
+
 LOG = logging.getLogger("mock-signer")
 
 # NIST P-256 (secp256r1) domain parameters.
@@ -149,32 +151,18 @@ class MockSigner:
             self._maybe_delay()
             private, public = generate_key()
             cred_id = secrets.token_bytes(16)
+            x, y = (value.to_bytes(32, "big") for value in public)
+            auth = registration_data(rp_id, request["sign_count"], bytes.fromhex(request["aaguid"]), cred_id, x, y)
+            sig = sign_digest(private, hashlib.sha256(auth + bytes.fromhex(client_hash)).digest())
             self._keys[cred_id.hex()] = (private, rp_id)
             return {
                 "id": request_id,
                 "pub_key_x": public[0].to_bytes(32, "big").hex(),
                 "pub_key_y": public[1].to_bytes(32, "big").hex(),
                 "cred_id": cred_id.hex(),
+                "verified": True,
+                "raw_sig": sig.hex(),
             }
-
-        if action == "attest":
-            # Self-attestation: sign the MakeCredential authData digest with
-            # the same credential key. The daemon includes the result in a
-            # packed attStmt so libfido2's fido2-cred can print the credential
-            # (its CLI cannot format a "none" attestation with no signature).
-            cred_id_hex = request.get("cred_id")
-            digest_hex = request.get("digest")
-            if not isinstance(cred_id_hex, str):
-                raise ValueError("cred_id must be hex")
-            if not isinstance(digest_hex, str) or len(digest_hex) != 64:
-                raise ValueError("digest must be 32 bytes of hex")
-            entry = self._keys.get(cred_id_hex)
-            if entry is None:
-                raise KeyError("unknown credential")
-            private, _bound_rp = entry
-            self._maybe_delay()
-            digest = bytes.fromhex(digest_hex)
-            return {"id": request_id, "raw_sig": sign_digest(private, digest).hex()}
 
         if action == "get_assertion":
             rp_id = request.get("rp_id")
@@ -196,7 +184,7 @@ class MockSigner:
                 raise ValueError("credential is bound to a different rp_id")
 
             self._maybe_delay()
-            return {"id": request_id, "raw_sig": sign_digest(private, digest).hex()}
+            return {"id": request_id, "verified": True, "raw_sig": sign_digest(private, digest).hex()}
 
         raise ValueError(f"unknown action: {action!r}")
 
