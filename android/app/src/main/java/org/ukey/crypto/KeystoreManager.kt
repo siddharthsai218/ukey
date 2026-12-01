@@ -107,17 +107,14 @@ class KeystoreManager(context: Context) {
 
     /**
      * Resolves the stateless credential ID, verifies its RP binding, and
-     * returns a Signature initialized with the 32-byte digest.
+     * initializes the per-use signing operation for the biometric prompt.
      */
-    fun prepareSignature(rpId: String, credId: ByteArray, digest: ByteArray): PreparedSignature {
+    fun prepareSignature(rpId: String, credId: ByteArray): PreparedSignature {
         if (!isDeviceSecure()) {
             throw CredentialException("device_not_secure: set a PIN, pattern or password")
         }
         if (credId.size != EcUtil.CREDENTIAL_ID_BYTES) {
             throw CredentialException("unknown_credential: invalid credential id length")
-        }
-        if (digest.size != 32) {
-            throw CredentialException("invalid_digest: digest must be 32 bytes")
         }
 
         val rpHash = credId.copyOfRange(0, EcUtil.RP_HASH_BYTES)
@@ -149,7 +146,6 @@ class KeystoreManager(context: Context) {
         val signature = try {
             Signature.getInstance("NONEwithECDSA").apply {
                 initSign(privateKey)
-                update(digest)
             }
         } catch (exc: KeyPermanentlyInvalidatedException) {
             deleteAlias(alias)

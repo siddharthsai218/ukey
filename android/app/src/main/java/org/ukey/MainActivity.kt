@@ -345,6 +345,7 @@ class MainActivity : AppCompatActivity() {
                         val signature = result.cryptoObject?.signature
                             ?: throw IllegalStateException("biometric result has no signature")
                         check(signature === challenge.signature)
+                        signature.update(challenge.digest)
                         AuthOutcome.Signed(DerUtils.derToRaw(signature.sign()))
                     } catch (exc: Exception) {
                         AuthOutcome.Failure(

@@ -224,14 +224,14 @@ class UKeyService : Service() {
             } else {
                 Ceremony.verifyAssertion(request.rpId, requireNotNull(request.authData), challenge, requireNotNull(request.digest))
             }
-            val prepared = keystore.prepareSignature(request.rpId, id, digest)
+            val prepared = keystore.prepareSignature(request.rpId, id)
             val kind = when {
                 enrolling -> AuthKind.REGISTRATION
                 prepared.needsLegacyBinding -> AuthKind.LINK_LEGACY
                 else -> AuthKind.ASSERTION
             }
             val outcome = BridgeState.awaitAuthorization(AuthChallenge(
-                promptIds.incrementAndGet(), kind, request.rpId, Hex.encode(id), prepared.signature,
+                promptIds.incrementAndGet(), kind, request.rpId, Hex.encode(id), prepared.signature, digest,
             ))
             when (outcome) {
                 is AuthOutcome.Signed -> {
@@ -240,11 +240,9 @@ class UKeyService : Service() {
                     val response = if (info != null) {
                         Protocol.credentialResponse(request.id, info, outcome.rawSignature)
                     } else Protocol.signatureResponse(request.id, outcome.rawSignature, keystore.publicKey(prepared.alias))
+                    if (info != null) keystore.commitNew(info.alias)
                     wire.writeMessage(response)
-                    if (info != null) {
-                        keystore.commitNew(info.alias)
-                        newInfo = null
-                    }
+                    newInfo = null
                     BridgeState.record(request.rpId, label, LogOutcome.SUCCESS, "Approved")
                 }
                 AuthOutcome.Cancelled -> {
