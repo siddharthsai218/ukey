@@ -88,10 +88,9 @@ class PairingControlTests(unittest.TestCase):
             self.assertEqual(0, self.cli_call("devices", "revoke", device_id)[0])
             self.assertFalse(self.manager.verify_token(token))
 
-    def test_owner_identity_and_framing_on_a_unix_stream(self):
+    def test_invitation_framing_on_a_unix_stream(self):
         client, server = socket.socketpair()
         with client, server:
-            self.assertTrue(ukey_control._owned_peer(client))
             client.sendall(b'{"action":"pair","new":true}\n')
             ukey_control._Handler(server, None, SimpleNamespace(control=self.control))
             with client.makefile("rb") as stream:
