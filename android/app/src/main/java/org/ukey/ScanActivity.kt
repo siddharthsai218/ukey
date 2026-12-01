@@ -12,7 +12,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.ReaderException
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 
@@ -23,7 +22,7 @@ class ScanActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var preview: SurfaceView
     private var surfaceReady = false
     private var resumed = false
-    private val reader = QRCodeReader()
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -45,6 +44,7 @@ class ScanActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onResume() { super.onResume(); resumed = true; startCamera() }
+    override fun onDestroy() { worker.shutdownNow(); super.onDestroy() }
     override fun onPause() { resumed = false; stopCamera(); super.onPause() }
     override fun surfaceCreated(holder: SurfaceHolder) { surfaceReady = true; startCamera() }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
@@ -84,20 +84,23 @@ class ScanActivity : Activity(), SurfaceHolder.Callback {
         c.setOneShotPreviewCallback { data, source ->
             if (source !== camera || isFinishing) return@setOneShotPreviewCallback
             val size = source.parameters.previewSize
-            try {
-                val y = PlanarYUVLuminanceSource(data, size.width, size.height, 0, 0, size.width, size.height, false)
-                val raw = reader.decode(BinaryBitmap(HybridBinarizer(y))).text
-                Invitation.parse(raw)
-                setResult(RESULT_OK, Intent().putExtra("invitation", raw))
-                finish()
-            } catch (_: ReaderException) {
-                // The next frame may be sharper.
-            } catch (_: Exception) {
-                // Ignore other QR codes in the camera's field of view.
-            } finally {
-                reader.reset()
+            worker.execute {
+                val raw = try {
+                    val y = PlanarYUVLuminanceSource(data, size.width, size.height, 0, 0, size.width, size.height, false)
+                    QRCodeReader().decode(BinaryBitmap(HybridBinarizer(y))).text.also { Invitation.parse(it) }
+                } catch (_: Exception) {
+                    null
+                }
+                runOnUiThread {
+                    if (camera !== c || isFinishing || isDestroyed) return@runOnUiThread
+                    if (raw != null) {
+                        setResult(RESULT_OK, Intent().putExtra("invitation", raw))
+                        finish()
+                    } else {
+                        preview.postDelayed({ if (camera === c) requestFrame(c) }, 120L)
+                    }
+                }
             }
-            if (!isFinishing) preview.postDelayed({ if (camera === c) requestFrame(c) }, 120L)
         }
     }
 
