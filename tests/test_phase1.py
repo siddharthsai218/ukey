@@ -249,6 +249,46 @@ class CtapTests(unittest.TestCase):
         self.engine.is_enabled = lambda: False
         self.assertEqual(self.engine.handle(b"\x01" + cbor2.dumps(self.make_request()), self.cancel, lambda: None), b"\x27")
 
+    def test_interrupted_enrollment_discards_approval(self) -> None:
+        request = b"\x01" + cbor2.dumps(self.make_request())
+        original = self.signer.request
+        for mode in ("none", "self"):
+            for interrupt in ("cancel", "pause"):
+                with self.subTest(mode=mode, interrupt=interrupt):
+                    self.engine.attestation = mode
+                    self.engine.is_enabled = lambda: True
+                    self.cancel.clear()
+                    def interrupt_after_signing(*args):
+                        signed = original(*args)
+                        if interrupt == "cancel":
+                            self.cancel.set()
+                        else:
+                            self.engine.is_enabled = lambda: False
+                        return signed
+                    with patch.object(self.signer, "request", side_effect=interrupt_after_signing):
+                        response = self.engine.handle(request, self.cancel, lambda: None)
+                    self.assertEqual(response, b"\x2d" if interrupt == "cancel" else b"\x27")
+                    self.assertFalse(daemon_mod.Ctap2Engine(self.signer).credentials)
+
+    def test_existing_credential_survives_conflicting_enrollment(self) -> None:
+        self.call(daemon_mod.CTAP2_CMD_MAKE_CREDENTIAL, self.make_request())
+        original = self.engine.credentials.copy()
+        # FakeSigner deliberately returns a fixed ID and generates a fresh key.
+        response = self.engine.handle(b"\x01" + cbor2.dumps(self.make_request()), self.cancel, lambda: None)
+        self.assertEqual(response, bytes([daemon_mod.CTAP2_ERR_OTHER]))
+        self.assertEqual(daemon_mod.Ctap2Engine(self.signer).credentials, original)
+
+    def test_assertion_must_cover_the_current_challenge(self) -> None:
+        self.call(daemon_mod.CTAP2_CMD_MAKE_CREDENTIAL, self.make_request())
+        credential = next(iter(self.engine.credentials))
+        request = {1: "example.com", 2: b"a" * 32, 3: [{"type": "public-key", "id": credential}]}
+        first = self.call(daemon_mod.CTAP2_CMD_GET_ASSERTION, request)
+        stale = {"verified": True, "raw_sig": _der_to_raw(first[3]).hex()}
+        request[2] = b"b" * 32
+        with patch.object(self.signer, "request", return_value=stale):
+            response = self.engine.handle(b"\x02" + cbor2.dumps(request), self.cancel, lambda: None)
+        self.assertEqual(response, bytes([daemon_mod.CTAP2_ERR_OTHER]))
+
     def test_sign_count_persists_across_reloads(self) -> None:
         import os
         import tempfile

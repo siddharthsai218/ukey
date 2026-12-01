@@ -102,6 +102,7 @@ CTAP2_ERR_INVALID_COMMAND = 0x01
 CTAP2_ERR_INVALID_PARAMETER = 0x02
 CTAP2_ERR_INVALID_LENGTH = 0x03
 CTAP2_ERR_UNSUPPORTED_ALGORITHM = 0x26
+CTAP2_ERR_OPERATION_DENIED = 0x27
 CTAP2_ERR_UNSUPPORTED_OPTION = 0x2B
 CTAP2_ERR_INVALID_OPTION = 0x2C
 CTAP2_ERR_KEEPALIVE_CANCEL = 0x2D
@@ -377,6 +378,9 @@ class Ctap2Engine:
     def _remember(self, credential: Credential) -> None:
         with self._engine_lock:
             previous = self.credentials.get(credential.cred_id)
+            if previous is not None and (previous.rp_id != credential.rp_id or
+                    (previous.x and (previous.x, previous.y) != (credential.x, credential.y))):
+                raise CtapError(CTAP2_ERR_OTHER, "credential ID is already bound to another key")
             self.credentials[credential.cred_id] = credential
             try:
                 self._save_credentials()
@@ -459,8 +463,7 @@ class Ctap2Engine:
         cancel: threading.Event,
         keepalive: Callable[[], None],
     ) -> dict[int, Any]:
-        if self.is_enabled is not None and not self.is_enabled():
-            raise CtapError(0x27, "uKey paused")
+        self._check_approval_allowed(cancel)
         client_hash = _as_bytes(params.get(1), "clientDataHash", 32)
         rp = _as_map(params.get(2), "rp")
         user = _as_map(params.get(3), "user")
@@ -531,17 +534,22 @@ class Ctap2Engine:
 
         auth_data = registration_data(rp_id, counter, self.aaguid, cred_id, x, y)
         signature = self._verify_approval(response, x, y, auth_data, client_hash)
-        if cancel.is_set():
-            raise SignerCancelled()
+        self._check_approval_allowed(cancel)
         self._remember(Credential(cred_id, rp_id, x, y, time.time()))
         if self.attestation == "none":
             return {1: "none", 2: auth_data, 3: {}}
         return {1: "packed", 2: auth_data, 3: {"alg": -7, "sig": signature}}
 
+    def _check_approval_allowed(self, cancel: threading.Event) -> None:
+        if cancel.is_set():
+            raise SignerCancelled()
+        if self.is_enabled is not None and not self.is_enabled():
+            raise CtapError(CTAP2_ERR_OPERATION_DENIED, "uKey paused")
+
     def _verify_approval(self, response: dict[str, Any], x: bytes, y: bytes,
                          auth_data: bytes, client_hash: bytes) -> bytes:
         if response.get("verified") is not True:
-            raise CtapError(0x27, "phone did not confirm user verification")
+            raise CtapError(CTAP2_ERR_OPERATION_DENIED, "phone did not confirm user verification")
         try:
             return verified_signature(x, y, hashlib.sha256(auth_data + client_hash).digest(),
                                       self._hex_field(response, "raw_sig", 64))
@@ -597,6 +605,7 @@ class Ctap2Engine:
         x = credential.x or self._hex_field(response, "pub_key_x", 32)
         y = credential.y or self._hex_field(response, "pub_key_y", 32)
         signature = self._verify_approval(response, x, y, auth_data, client_hash)
+        self._check_approval_allowed(cancel)
         if not credential.x:
             self._remember(Credential(credential.cred_id, rp_id, x, y, time.time()))
         return {
@@ -619,8 +628,10 @@ class Ctap2Engine:
                 if not isinstance(cred_id, bytes):
                     continue
                 credential = self.credentials.get(cred_id)
-                if credential is not None and credential.rp_id == rp_id:
-                    return credential
+                if credential is not None:
+                    if credential.rp_id == rp_id:
+                        return credential
+                    continue
                 # Stateless uKey credential fallback:
                 # If cred_id was created by Android Keystore for this RP, its first 16 bytes match SHA256(rp_id)[:16]
                 if len(cred_id) == 32 and cred_id[:16] == rp_prefix:
