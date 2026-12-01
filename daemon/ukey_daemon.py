@@ -33,6 +33,7 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cbor2
@@ -806,7 +807,9 @@ class UKeyDaemon:
         self.enabled = bool(getattr(args, "enabled", True))
         self.auto_lock = bool(getattr(args, "auto_lock", False))
         self.auto_lock_grace_seconds = int(getattr(args, "auto_lock_grace_seconds", 5))
-        self.pairing_manager = PairingManager()
+        config_file = Path(getattr(args, "config", None) or ukey_config.config_path()).expanduser()
+        self.pairing_manager = PairingManager(os.environ.get("UKEY_PAIRING_PATH") or
+                                              config_file.with_name("pairing.json"))
         self.device = UhidDevice(path=args.uhid, name=args.device_name)
         self.signer = SignerBridge(
             args.listen_host,
@@ -818,6 +821,7 @@ class UKeyDaemon:
         self.ctap = Ctap2Engine(
             self.signer,
             attestation=args.attestation,
+            cred_file=str(config_file.with_name("credentials.json")),
             is_enabled=lambda: self.enabled,
         )
         self.control = PairingControl(

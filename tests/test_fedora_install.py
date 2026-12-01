@@ -72,6 +72,18 @@ class DesktopInstallTests(unittest.TestCase):
         self.assertEqual(status["lan_ip"], "127.0.0.1")
         self.assertEqual(self.config.read_bytes(), original)
 
+    def test_explicit_config_selects_the_pairing_and_credential_directory(self):
+        config = self.directory / "separate" / "config.json"
+        args = ukey_daemon.build_parser().parse_args(["--config", str(config)])
+        cfg = ukey_config.resolve_config(args, path=config, create=True)
+        for key, value in cfg.to_dict().items():
+            setattr(args, key, value)
+        with patch.dict(os.environ):
+            os.environ.pop("UKEY_PAIRING_PATH", None)
+            daemon = ukey_daemon.UKeyDaemon(args)
+        self.assertEqual(daemon.pairing_manager.path, config.with_name("pairing.json"))
+        self.assertEqual(Path(daemon.ctap._cred_file), config.with_name("credentials.json"))
+
     def test_stopped_service_offers_recovery_without_querying_hub(self):
         command = runpy.run_path(str(ROOT / "scripts/ukeyctl"))["cmd_status"]
         with patch.dict(command.__globals__, {"_service_state": lambda: "inactive",

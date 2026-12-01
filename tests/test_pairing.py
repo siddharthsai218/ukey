@@ -65,6 +65,15 @@ class TestPairingManager(unittest.TestCase):
         # Even the original valid PIN must now be rejected during lockout
         self.assertIsNone(self.manager.pair_with_pin(valid_pin, device_name="Legit Device"))
 
+    def test_invitation_and_bearer_token_are_absent_from_diagnostics(self):
+        with self.assertLogs("ukey.pairing", level="DEBUG") as logs:
+            invitation = self.manager.get_or_create_pin()
+            token = self.manager.pair_with_pin(invitation, "Test phone")
+            self.assertTrue(self.manager.verify_token(token))
+            self.assertTrue(self.manager.revoke_device(self.manager.list_devices()[0]["id"]))
+        for secret in (invitation, token):
+            self.assertNotIn(secret, "\n".join(logs.output))
+
     def test_expired_invitation(self) -> None:
         pin = self.manager.get_or_create_pin()
         self.manager._pin_created_at -= 900

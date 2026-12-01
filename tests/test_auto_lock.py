@@ -48,6 +48,7 @@ class AutoLockTests(unittest.TestCase):
             {
                 "PATH": f"{self.fake_bin}:{os.environ.get('PATH', '')}",
                 "UKEY_LOGINCTL_LOG": str(self.log_path),
+                "UKEY_CONFIG": str(self.temp_path / "config.json"),
                 "UKEY_PAIRING_PATH": str(self.temp_path / "pairing.json"),
             },
             clear=False,
