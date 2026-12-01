@@ -5,12 +5,10 @@ import json
 import os
 from pathlib import Path
 import runpy
-import socket
 import stat
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,14 +86,12 @@ class PairingControlTests(unittest.TestCase):
             self.assertEqual(0, self.cli_call("devices", "revoke", device_id)[0])
             self.assertFalse(self.manager.verify_token(token))
 
-    def test_invitation_framing_on_a_unix_stream(self):
-        client, server = socket.socketpair()
-        with client, server:
-            client.sendall(b'{"action":"pair","new":true}\n')
-            ukey_control._Handler(server, None, SimpleNamespace(control=self.control))
-            with client.makefile("rb") as stream:
-                response = ukey_control._read(stream, 4096)
-            self.assertEqual(response["invitation"]["pin"], self.manager.get_or_create_pin())
+    def test_control_protocol_frames_have_an_explicit_size_limit(self):
+        frame = ukey_control._encode({"action": "devices"})
+        self.assertEqual(ukey_control._read(io.BytesIO(frame), len(frame)), {"action": "devices"})
+        for malformed in (frame[:-1], b"[]\n", b"x" * 500 + b"\n"):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                ukey_control._read(io.BytesIO(malformed), 128)
 
     def test_requires_matching_peer_uid(self):
         with patch.object(ukey_control.os, "getuid", return_value=17):
