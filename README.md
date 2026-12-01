@@ -14,7 +14,7 @@ An open-source authenticator: a Python daemon creates a USB-style HID security k
   <a href="https://docs.kernel.org/hid/uhid.html"><img src="https://img.shields.io/badge/Kernel-/dev/uhid-22C55E.svg?style=flat-square&logo=linux&logoColor=white" alt="Linux Kernel /dev/uhid"></a>
   <a href="https://developer.android.com/privacy-and-security/keystore"><img src="https://img.shields.io/badge/Android-AndroidKeyStore-10B981.svg?style=flat-square&logo=android&logoColor=white" alt="AndroidKeyStore"></a>
   <a href="https://fidoalliance.org/specs/fido-v2.0-ps-20190130/fido-client-to-authenticator-protocol-v2.0-ps-20190130.html"><img src="https://img.shields.io/badge/Protocol-FIDO2%20%2F%20CTAP2-06B6D4.svg?style=flat-square" alt="FIDO2 / CTAP2"></a>
-  <a href="https://github.com/siddharthsai218/ukey/actions"><img src="https://img.shields.io/badge/Tests-39%20passed-brightgreen.svg?style=flat-square" alt="Tests"></a>
+  <a href="https://github.com/siddharthsai218/ukey/actions"><img src="https://github.com/siddharthsai218/ukey/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="https://www.gnu.org/licenses/gpl-3.0"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square" alt="License: GPLv3"></a>
 </p>
 
@@ -33,7 +33,7 @@ An open-source authenticator: a Python daemon creates a USB-style HID security k
 | CTAP2 `getInfo` | **Working** | Python tests; `fido2-token -I` |
 | CTAP2 `makeCredential` | **Working** | Python tests; `fido2-cred -M` / `-V`; non-resident, packed self-attestation |
 | CTAP2 `getAssertion` | **Working** | Python tests; `fido2-assert -G` / `-V`; ES256 |
-| Phone pairing | **Working** | `tests/test_pairing.py`; one-time 6-digit PIN, 256-bit device token, lockout, revoke |
+| Phone pairing | **Working** | `tests/test_pairing.py`; single-use invitation, pinned TLS 1.3, 256-bit device token, lockout, revoke |
 | Android signer | **Working** | Kotlin source and unit tests; StrongBox preferred, TEE fallback |
 | Credential metadata | **Working** | `~/.config/ukey/credentials.json`; credential ID, RP ID, public key |
 | Local controls | **Working** | `ukeyctl` menu/status/config/doctor; dashboard on `127.0.0.1:8444` |
@@ -44,7 +44,7 @@ An open-source authenticator: a Python daemon creates a USB-style HID security k
 
 - **Host Workflows:** End-to-end testing for browser WebAuthn and OpenSSH `ecdsa-sk` key workflows is actively underway.
 - **CTAP1 / PAM:** Backward-compatibility layer for PAM/sudo login is in active development.
-- **Protocol Depth:** Discoverable (resident) credentials (`rk=true`) and mutual handshake authentication are actively being developed.
+- **Protocol Depth:** Discoverable (resident) credentials (`rk=true`) are outside the current release scope.
 - See [`docs/STATUS.md`](docs/STATUS.md) for the live ledger of every feature and test.
 
 ---
@@ -61,7 +61,7 @@ ukey doctor
 fido2-token -L
 ```
 
-The installer uses sudo for the system packages and device permissions. It starts the daemon under your login account and checks that the local hub and the uKey device are reachable. The installed Phase 1 service uses the USB loopback bridge. An upgrade preserves your stored wireless preference, signing pause, auto-lock setting and credentials. The phone can be disconnected during the device check.
+The installer uses sudo for the system packages and device permissions. It starts the daemon under your login account and checks that the local hub and the uKey device are reachable. The installed service uses the USB loopback bridge. An upgrade preserves your stored wireless preference, signing pause, auto-lock setting and credentials. The phone can be disconnected during the device check.
 
 In a new terminal, either `ukey` or `ukeyctl` opens the terminal controls. If Fedora cannot find the commands, run `./install.sh --cli-only` and follow the printed PATH instruction. From the checkout, `./scripts/ukey status` also works.
 
@@ -82,14 +82,7 @@ The installer has package branches for Fedora, Debian/Ubuntu, Arch, and openSUSE
 
 ## Pair an Android phone
 
-Build and install the app from `android/` with Gradle, then connect it over USB:
-
-```bash
-adb reverse tcp:8443 tcp:8443
-./scripts/ukeyctl pair
-```
-
-Enter the one-time 6-digit PIN shown by `ukeyctl pair` in the app. Pairing returns a 256-bit device token that the phone stores for subsequent connections. The PIN is single-use, rotates when requested, and is invalidated after five failed attempts. `./scripts/ukeyctl devices` lists paired phones and allows one-click revocation.
+Install the Android app and Fedora companion from the same revision, then pair over USB. Run `adb reverse tcp:8443 tcp:8443` and `ukey pair --json`. Paste the invitation into the phone app, check the fingerprint against your laptop, and confirm pairing. The phone uses its saved token on subsequent connections. [Upgrade instructions, phone checks and recovery](docs/PHASE_2.md)
 
 ### Local controls
 
@@ -100,7 +93,7 @@ Enter the one-time 6-digit PIN shown by `ukeyctl pair` in the app. Pairing retur
 ./scripts/ukeyctl web           # http://127.0.0.1:8444
 ```
 
-The loopback dashboard shows the daemon state and paired devices. Run `ukey pair` in the terminal to view a pairing PIN.
+The loopback dashboard shows the daemon state and paired devices. Run `ukey pair` in the terminal to view a short-lived invitation.
 
 ---
 
@@ -116,7 +109,7 @@ Linux host
                                         ├─ CTAP2 engine
                                         ├─ credential metadata
                                         ├─ pairing manager
-                                        ├─ signer bridge (TCP :8443)
+                                        ├─ signer bridge (TLS 1.3 :8443)
                                         └─ local dashboard (:8444)
                                                     ▲
                                                     │ local loopback (adb reverse)
@@ -129,7 +122,7 @@ Linux host
                                              └─ TEE fallback
 ```
 
-The daemon owns no private keys. It asks the signer to sign; the phone gates that operation behind a biometric prompt and keeps the key inside AndroidKeyStore.
+The daemon holds a private TLS server key. Site and SSH signing keys stay on the phone. It asks the signer to sign; the phone gates that operation behind a biometric prompt and keeps the key inside AndroidKeyStore.
 
 ---
 
@@ -141,7 +134,7 @@ The daemon owns no private keys. It asks the signer to sign; the phone gates tha
 bash -n install.sh setup_udev.sh scripts/setup_pam_sudo.sh
 ```
 
-39 tests currently pass. Coverage includes CTAPHID framing, CBOR canonicalization, CTAP2 make/assert, configuration validation, auto-lock behavior, pairing/token auth, and the signer bridge. CI runs Python 3.10–3.12 plus shell and systemd syntax checks.
+Coverage includes CTAPHID framing, CBOR canonicalization, CTAP2 make/assert, configuration validation, auto-lock behavior, pairing/token auth, and the signer bridge. CI runs Python 3.10–3.12 plus Android unit tests, debug assembly, and shell and systemd syntax checks.
 
 ---
 
@@ -150,7 +143,7 @@ bash -n install.sh setup_udev.sh scripts/setup_pam_sudo.sh
 uKey is designed local-first with defense in depth:
 
 - **Hardware Key Isolation:** P-256 private keys are generated inside Android's hardware keystore (`AndroidKeyStore`) with StrongBox / TEE backing. Software keys are rejected. Keys never leave physical silicon.
-- **Biometric Presence:** Every assertion requires physical `BiometricPrompt` authorization on the phone.
+- **Biometric Presence:** Registration and each assertion require `BiometricPrompt` authorization on the phone.
 - **Local Loopback Transport:** Default binding to `127.0.0.1` via `adb reverse`. Zero cloud dependence and zero external telemetry.
 - **Safe Defaults:** Config file stored with `0600` permissions in `~/.config/ukey/`.
 
