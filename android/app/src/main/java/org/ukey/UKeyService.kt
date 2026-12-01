@@ -142,7 +142,8 @@ class UKeyService : Service() {
             return
         }
 
-        connectionJob?.cancel()
+        val previousJob = connectionJob
+        previousJob?.cancel()
         connectionJob = null
         client?.close()
         client = null
@@ -178,6 +179,7 @@ class UKeyService : Service() {
         client = newClient
         connectionJob = serviceScope.launch {
             try {
+                previousJob?.join()
                 newClient.run()
             } catch (cancelled: CancellationException) {
                 throw cancelled

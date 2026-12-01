@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun observeBridgeState() {
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch {
                     BridgeState.connection.collect { snapshot ->
                         renderConnection(snapshot)
