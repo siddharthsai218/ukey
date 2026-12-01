@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from ukey_discovery import ServicePublisher
 from ukey_pairing import PairingManager
 from ukey_tls import create_server_ssl_context, get_or_create_tls_cert
 
@@ -39,6 +40,7 @@ class SignerBridge:
         self.fingerprint = ""
         self._peer_id = ""
         self._server = None
+        self.publisher = ServicePublisher()
         self._context = None
         self._conn = None
         self._conn_cond = threading.Condition()
@@ -72,7 +74,32 @@ class SignerBridge:
             self._server = server
             self._conn_cond.notify_all()
 
-    def _authenticate(self, conn, addr) -> None:
+    def _close_listener(self):
+        if self._server is not None:
+            self._close(self._server)
+            self._server = None
+        self.publisher.stop()
+
+    def rebind(self, host):
+        with self._conn_cond:
+            if host == self.host:
+                return
+            original = self.host
+            self._close_listener()
+            self.host = host
+            try:
+                if self.pairing_manager.accepting:
+                    self.open_listener()
+            except OSError:
+                self.host = original
+                if self.pairing_manager.accepting:
+                    self.open_listener()
+                raise
+            if host == "127.0.0.1" and self.peer_ip != host:
+                self._drop_conn(self._conn)
+            self._conn_cond.notify_all()
+
+    def _authenticate(self, conn, addr, listener=None) -> None:
         msg = bytearray()
         deadline = time.monotonic() + 3
         while b"\n" not in msg and len(msg) < 4096:
@@ -94,7 +121,7 @@ class SignerBridge:
             return
         name = "".join(c for c in name if c.isprintable())[:64]
         with self._conn_cond:
-            if self._stop.is_set():
+            if self._stop.is_set() or (listener is not None and self._server is not listener):
                 return
             action = request.get("action")
             if action == "pair" and isinstance(request.get("pin"), str):
@@ -135,9 +162,10 @@ class SignerBridge:
                     self._conn_cond.wait(0.5)
                     continue
                 if not self.pairing_manager.accepting:
-                    server.close()
-                    self._server = None
+                    self._close_listener()
                     continue
+                if self.host == "0.0.0.0":
+                    self.publisher.refresh(server.getsockname()[1], self.fingerprint)
             try:
                 conn, addr = server.accept()
             except socket.timeout:
@@ -146,16 +174,16 @@ class SignerBridge:
                 if self._stop.is_set():
                     return
                 continue
-            self._admit(conn, addr)
+            self._admit(conn, addr, server)
 
-    def _admit(self, raw, addr) -> None:
+    def _admit(self, raw, addr, listener=None) -> None:
         conn = raw
         try:
             raw.settimeout(3)
             if raw.family in (socket.AF_INET, socket.AF_INET6):
                 raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn = self._context.wrap_socket(raw, server_side=True)
-            self._authenticate(conn, addr)
+            self._authenticate(conn, addr, listener)
         except (OSError, ValueError, UnicodeError, RecursionError):
             LOG.debug("Rejected incomplete signer connection")
         finally:
@@ -272,8 +300,7 @@ class SignerBridge:
     def stop(self) -> None:
         self._stop.set()
         with self._conn_cond:
-            if self._server:
-                self._server.close()
+            self._close_listener()
             self._conn_cond.notify_all()
             self._drop_conn(self._conn)
         if self._thread:

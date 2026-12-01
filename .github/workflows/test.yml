@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: ["main", "phase-1/fedora-install", "phase-2/secure-pairing"]
+    branches: ["main", "phase-1/fedora-install", "phase-2/secure-pairing", "phase-3/wifi-hub"]
   pull_request:
 
 jobs:

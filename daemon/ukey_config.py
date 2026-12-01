@@ -198,7 +198,7 @@ def resolve_config(
     listen_host = config.listen_host
     if getattr(args, "listen_host", None) is not None:
         listen_host = args.listen_host
-    elif getattr(args, "wireless", None) is False:
+    elif not wireless:
         listen_host = "127.0.0.1"
     elif wireless:
         listen_host = "0.0.0.0"
