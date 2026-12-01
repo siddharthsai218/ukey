@@ -33,6 +33,8 @@ import secrets
 import signal
 import socket
 import sys
+from ukey_tls import pinned_connection
+
 import threading
 import time
 from typing import Any, Optional
@@ -237,7 +239,7 @@ def main() -> int:
     parser.add_argument(
         "--pin",
         default=os.environ.get("UKEY_PAIRING_PIN", ""),
-        help="6-digit pairing PIN if first-time pairing",
+        help="single-use pairing invitation if first-time pairing",
     )
     parser.add_argument(
         "--delay-ms",
@@ -246,6 +248,7 @@ def main() -> int:
         help="artificial delay before signing, useful for testing KEEPALIVE",
     )
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--fingerprint", required=True, help="Trusted daemon SHA-256 certificate fingerprint")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -264,16 +267,16 @@ def main() -> int:
     signer = MockSigner(delay_ms=args.delay_ms)
     LOG.info("mock signer starting (delay=%dms), target %s:%d", args.delay_ms, args.host, args.port)
 
+    token = args.token
     while not stop.is_set():
         try:
-            conn = socket.create_connection((args.host, args.port), timeout=5.0)
+            conn = pinned_connection(args.host, args.port, args.fingerprint)
         except OSError as exc:
             LOG.warning("cannot reach daemon at %s:%d: %s; retrying", args.host, args.port, exc)
             stop.wait(1.0)
             continue
 
         LOG.info("connected to daemon")
-        token = args.token
         if not token and args.pin:
             # First-time pair
             conn.sendall(json.dumps({"action": "pair", "pin": args.pin, "device_name": "Mock Signer"}).encode("utf-8") + b"\n")

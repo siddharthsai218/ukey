@@ -39,6 +39,8 @@ import cbor2
 
 import ukey_config
 from ukey_es256 import registration_data, verified_signature
+from ukey_bridge import SignerBridge, SignerCancelled, SignerError
+from ukey_control import PairingControl
 from ukey_pairing import PairingManager
 from ukey_web import UKeyWebServer
 
@@ -223,330 +225,6 @@ class CtapError(Exception):
     def __init__(self, code: int, message: str = "") -> None:
         super().__init__(message or f"CTAP2 error 0x{code:02x}")
         self.code = code
-
-
-class SignerError(Exception):
-    pass
-
-
-class SignerCancelled(Exception):
-    pass
-
-
-# ---------------------------------------------------------------------------
-# Signer bridge
-# ---------------------------------------------------------------------------
-
-
-class SignerBridge:
-    """Listens for one signer connection and performs request/response RPC."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        connect_timeout: float = 8.0,
-        pairing_manager: Optional[PairingManager] = None,
-        on_disconnect: Optional[Callable[[], None]] = None,
-        on_connect: Optional[Callable[[], None]] = None,
-    ) -> None:
-        self.host = host
-        self.port = port
-        self.connect_timeout = connect_timeout
-        self.pairing_manager = pairing_manager
-        self.on_disconnect = on_disconnect
-        self.on_connect = on_connect
-        self.peer_ip: str = ""
-        self.peer_device_name: str = ""
-        self._server: Optional[socket.socket] = None
-        self._conn: Optional[socket.socket] = None
-        self._conn_cond = threading.Condition()
-        self._io_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._request_id = 0
-
-    @property
-    def connected(self) -> bool:
-        with self._conn_cond:
-            return self._conn is not None
-
-    def start(self) -> None:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((self.host, self.port))
-        server.listen(2)
-        server.settimeout(0.5)
-        self._server = server
-        self._thread = threading.Thread(target=self._accept_loop, name="signer-accept", daemon=True)
-        self._thread.start()
-        LOG.info("signer socket listening on %s:%d", self.host, self.port)
-
-    def _perform_handshake(self, conn: socket.socket, addr: tuple[str, int]) -> bool:
-        peer_ip, peer_port = addr
-        if self.pairing_manager is None:
-            self.peer_ip = peer_ip
-            self.peer_device_name = "Local / Unrestricted"
-            return True
-
-        buffer = b""
-        start_t = time.monotonic()
-        while b"\n" not in buffer and (time.monotonic() - start_t) < 3.0:
-            try:
-                readable, _, _ = select.select([conn], [], [], 0.5)
-            except (OSError, ValueError):
-                return False
-            if not readable:
-                continue
-            try:
-                chunk = conn.recv(1024)
-            except OSError:
-                return False
-            if not chunk:
-                break
-            buffer += chunk
-            if len(buffer) > 4096:
-                break
-
-        line = buffer.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if not line:
-            LOG.warning("Unauthorized connection from %s:%d dropped: empty handshake", *addr)
-            return False
-
-        try:
-            msg = json.loads(line)
-        except Exception:
-            LOG.warning("Unauthorized connection from %s:%d dropped: malformed handshake payload", *addr)
-            return False
-
-        action = msg.get("action")
-        device_name = str(msg.get("device_name", "Android Phone"))[:64]
-
-        if action == "pair":
-            pin = str(msg.get("pin", "")).strip()
-            token = self.pairing_manager.pair_with_pin(pin, device_name=device_name)
-            if token:
-                self.peer_ip = peer_ip
-                self.peer_device_name = device_name
-                reply = {"status": "ok", "token": token, "message": "paired_successfully"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    return False
-                LOG.info("Pairing successful for '%s' from %s:%d", device_name, *addr)
-                return True
-            else:
-                reply = {"status": "error", "error": "invalid_pin"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    pass
-                LOG.warning("Pairing rejected for '%s' from %s:%d: invalid/expired PIN", device_name, *addr)
-                return False
-
-        elif action == "auth":
-            token = str(msg.get("token", "")).strip()
-            if self.pairing_manager.verify_token(token):
-                self.peer_ip = peer_ip
-                self.peer_device_name = device_name
-                reply = {"status": "ok", "message": "authenticated"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    return False
-                LOG.info("Authorized connection accepted for '%s' from %s:%d", device_name, *addr)
-                return True
-            else:
-                reply = {"status": "error", "error": "unauthorized"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    pass
-                LOG.warning("Unauthorized connection from %s:%d rejected: invalid device token", *addr)
-                return False
-
-        LOG.warning("Unauthorized connection from %s:%d rejected: unexpected action '%s'", *addr, action)
-        return False
-
-    def _accept_loop(self) -> None:
-        assert self._server is not None
-        while not self._stop.is_set():
-            try:
-                conn, addr = self._server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
-            if not self._perform_handshake(conn, addr):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-
-            with self._conn_cond:
-                old = self._conn
-                self._conn = conn
-                self._conn_cond.notify_all()
-            if old is not None:
-                try:
-                    old.close()
-                except OSError:
-                    pass
-            monitor = threading.Thread(
-                target=self._watch_conn,
-                args=(conn,),
-                name="signer-monitor",
-                daemon=True,
-            )
-            monitor.start()
-            LOG.info("signer connected from %s:%d (%s)", addr[0], addr[1], self.peer_device_name or "verified")
-            if self.on_connect is not None:
-                try:
-                    self.on_connect()
-                except Exception as exc:
-                    LOG.error("on_connect callback failed: %s", exc)
-
-    def _watch_conn(self, conn: socket.socket) -> None:
-        """Detect an idle peer disconnect without consuming request data."""
-        while not self._stop.is_set():
-            with self._conn_cond:
-                if self._conn is not conn:
-                    return
-            try:
-                readable, _, _ = select.select([conn], [], [], 0.25)
-            except (OSError, ValueError):
-                self._drop_conn(conn)
-                return
-            if not readable:
-                continue
-            try:
-                data = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-            except BlockingIOError:
-                continue
-            except OSError:
-                self._drop_conn(conn)
-                return
-            if not data:
-                self._drop_conn(conn)
-                return
-            # If unread data is pending for the request handler, sleep briefly
-            # to avoid a 100% CPU busy-spin while MSG_PEEK sees the buffered byte.
-            time.sleep(0.1)
-
-    def _drop_conn(self, conn: Optional[socket.socket] = None) -> None:
-        with self._conn_cond:
-            if conn is None or self._conn is conn:
-                current = self._conn
-                self._conn = None
-                self.peer_ip = ""
-                self.peer_device_name = ""
-            else:
-                current = None
-            self._conn_cond.notify_all()
-        if current is not None:
-            try:
-                current.close()
-            except OSError:
-                pass
-            if self.on_disconnect is not None:
-                try:
-                    self.on_disconnect()
-                except Exception as exc:
-                    LOG.error("on_disconnect callback failed: %s", exc)
-
-    def _wait_for_conn(
-        self,
-        cancel: threading.Event,
-        keepalive: Callable[[], None],
-    ) -> socket.socket:
-        deadline = time.monotonic() + self.connect_timeout
-        while True:
-            if cancel.is_set():
-                raise SignerCancelled()
-            with self._conn_cond:
-                if self._conn is not None:
-                    return self._conn
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise SignerError("no signer connected")
-                self._conn_cond.wait(min(0.1, remaining))
-            keepalive()
-
-    def request(
-        self,
-        payload: dict[str, Any],
-        cancel: threading.Event,
-        keepalive: Callable[[], None],
-        timeout: float = 30.0,
-    ) -> dict[str, Any]:
-        with self._io_lock:
-            conn = self._wait_for_conn(cancel, keepalive)
-            self._request_id = (self._request_id + 1) & 0xFFFFFFFF
-            request_id = self._request_id
-            message = dict(payload)
-            message["id"] = request_id
-            wire = json.dumps(message, separators=(",", ":")).encode() + b"\n"
-
-            try:
-                conn.sendall(wire)
-            except OSError as exc:
-                self._drop_conn(conn)
-                raise SignerError(f"cannot send to signer: {exc}") from exc
-
-            buffer = b""
-            deadline = time.monotonic() + timeout
-            try:
-                while True:
-                    if cancel.is_set():
-                        raise SignerCancelled()
-                    keepalive()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise SignerError("timed out waiting for signer")
-                    try:
-                        readable, _, _ = select.select([conn], [], [], min(0.1, remaining))
-                    except (OSError, ValueError) as exc:
-                        raise SignerError(f"signer socket failed: {exc}") from exc
-                    if not readable:
-                        continue
-                    data = conn.recv(65536)
-                    if not data:
-                        raise SignerError("signer disconnected")
-                    buffer += data
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
-                        if not line.strip():
-                            continue
-                        try:
-                            response = json.loads(line)
-                        except json.JSONDecodeError:
-                            LOG.warning("discarding non-JSON signer response")
-                            continue
-                        if response.get("id") != request_id:
-                            LOG.warning("discarding stale signer response id=%r", response.get("id"))
-                            continue
-                        if "error" in response:
-                            raise SignerError(str(response["error"]))
-                        return response
-            except (SignerCancelled, SignerError, OSError):
-                # Closing the connection is the only reliable way to abort a
-                # request that the signer is still processing.
-                self._drop_conn(conn)
-                raise
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-        self._drop_conn()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1131,10 +809,12 @@ class UKeyDaemon:
             attestation=args.attestation,
             is_enabled=lambda: self.enabled,
         )
+        self.control = PairingControl(
+            self.create_invitation, self.revoke_signer, self.pairing_manager.list_devices,
+        )
         self.web_server = UKeyWebServer(
             get_status_fn=self._get_web_status,
             set_enabled_fn=self._set_web_enabled,
-            revoke_device_fn=self.pairing_manager.revoke_device,
             host="127.0.0.1",
             port=8444,
         )
@@ -1152,6 +832,21 @@ class UKeyDaemon:
         self._auto_lock_done = False
         self._signer_seen = False
         self._shutting_down = False
+
+    def create_invitation(self, force_new: bool = False) -> dict[str, Any]:
+        pin = self.pairing_manager.get_or_create_pin(force_new)
+        if not pin:
+            raise ValueError("Pairing is temporarily locked. Try again in one minute.")
+        self.signer.open_listener()
+        host = self.args.listen_host
+        return {
+            "v": 1, "ip": get_primary_ip() if host == "0.0.0.0" else host,
+            "port": self.args.port, "pin": pin, "fp": self.signer.fingerprint,
+            "name": socket.gethostname(),
+        }
+
+    def revoke_signer(self, device_id: str) -> bool:
+        return self.signer.revoke(device_id)
 
     def _on_signer_connect(self) -> None:
         with self._auto_lock_cond:
@@ -1302,15 +997,17 @@ class UKeyDaemon:
         else:
             LOG.info("Host has no built-in fingerprint sensor; uKey Android StrongBox bridge is primary authenticator")
 
-        self.signer.start()
-        self.web_server.start()
         try:
             self.device.open()
-        except OSError as exc:
-            LOG.error("cannot open %s: %s", self.args.uhid, exc)
-            LOG.error("run setup_udev.sh first, or check that CONFIG_UHID is enabled")
+            self.signer.start()
+            self.control.start()
+            self.web_server.start()
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            LOG.error("Cannot start uKey: %s", exc)
             self.web_server.stop()
+            self.control.stop()
             self.signer.stop()
+            self.device.close()
             return 1
 
         LOG.info("virtual FIDO2 authenticator created")
@@ -1347,6 +1044,7 @@ class UKeyDaemon:
                 self._shutting_down = True
             self._cancel_auto_lock()
             self.web_server.stop()
+            self.control.stop()
             self.device.close()
             self.signer.stop()
             LOG.info("uKey daemon stopped")
