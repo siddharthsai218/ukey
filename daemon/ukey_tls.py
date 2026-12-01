@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """TLS 1.3 Transport Security for uKey daemon and clients.
 
-Provides mutual/pinned TLS encryption for the TCP bridge connecting the
-Linux daemon to the mobile client (or mock signer). Prevents network
-eavesdropping, tampering, and MITM attacks over Wi-Fi or local network interfaces.
+The Android client verifies the daemon certificate before sending an invitation
+or a saved device token. The mock signer verifies the same certificate pin.
 """
 
 from __future__ import annotations
 
 import datetime
+import fcntl
 import hashlib
+import hmac
 import ipaddress
 import logging
 import os
+import socket
 import ssl
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -33,14 +36,8 @@ def format_fingerprint(fp_hex: str) -> str:
 
 def get_cert_fingerprint(cert_pem_bytes: bytes) -> str:
     """Calculate the SHA-256 fingerprint of a DER-encoded X.509 certificate."""
-    try:
-        from cryptography import x509
-        cert = x509.load_pem_x509_certificate(cert_pem_bytes)
-        return cert.fingerprint(x509.hashes.SHA256()).hex().lower()
-    except Exception:
-        # Fallback using ssl.PEM_cert_to_DER_cert
-        der = ssl.PEM_cert_to_DER_cert(cert_pem_bytes.decode("ascii"))
-        return hashlib.sha256(der).hexdigest().lower()
+    der = ssl.PEM_cert_to_DER_cert(cert_pem_bytes.decode("ascii"))
+    return hashlib.sha256(der).hexdigest()
 
 
 def generate_self_signed_cert(cert_path: Path, key_path: Path) -> str:
@@ -101,7 +98,7 @@ def generate_self_signed_cert(cert_path: Path, key_path: Path) -> str:
 
         with open(cert_path, "wb") as f:
             f.write(cert_bytes)
-        os.chmod(cert_path, 0o644)
+        os.chmod(cert_path, 0o600)
 
         fp = cert.fingerprint(hashes.SHA256()).hex().lower()
         LOG.info("Generated new self-signed TLS certificate (fingerprint: %s)", format_fingerprint(fp))
@@ -130,7 +127,7 @@ def generate_self_signed_cert(cert_path: Path, key_path: Path) -> str:
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.chmod(key_path, 0o600)
-        os.chmod(cert_path, 0o644)
+        os.chmod(cert_path, 0o600)
         with open(cert_path, "rb") as f:
             return get_cert_fingerprint(f.read())
 
@@ -147,38 +144,52 @@ def get_or_create_tls_cert(
     cert_path = directory / CERT_FILENAME
     key_path = directory / KEY_FILENAME
 
-    if cert_path.exists() and key_path.exists():
-        with open(cert_path, "rb") as f:
-            fp = get_cert_fingerprint(f.read())
-        return cert_path, key_path, fp
-
-    fp = generate_self_signed_cert(cert_path, key_path)
-    return cert_path, key_path, fp
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (directory / ".tls.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if cert_path.exists() and key_path.exists():
+            return cert_path, key_path, get_cert_fingerprint(cert_path.read_bytes())
+        if cert_path.exists() or key_path.exists():
+            raise ValueError("Incomplete uKey TLS identity; restore the matching key and certificate")
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            cert = Path(staging) / CERT_FILENAME
+            key = Path(staging) / KEY_FILENAME
+            fingerprint = generate_self_signed_cert(cert, key)
+            os.replace(key, key_path)
+            os.replace(cert, cert_path)
+        return cert_path, key_path, fingerprint
 
 
 def create_server_ssl_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
-    """Create an SSLContext configured for TLS server operation (TLS 1.2+)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    return ctx
+
+
+def verify_peer_pin(peer_der: bytes, fingerprint: str) -> None:
+    pin = bytes.fromhex(fingerprint.replace(":", ""))
+    if len(pin) != 32:
+        raise ValueError("Expected a SHA-256 certificate fingerprint")
+    if not peer_der or not hmac.compare_digest(hashlib.sha256(peer_der).digest(), pin):
+        raise ssl.SSLCertVerificationError("Laptop certificate differs from the saved fingerprint")
+
+
+def pin_socket(raw: socket.socket, host: str, fingerprint: str) -> ssl.SSLSocket:
+    """TLS takes ownership of raw; release it if the trusted fingerprint does not match."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    conn = context.wrap_socket(raw, server_hostname=host)
     try:
-        ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    except AttributeError:
-        pass
-    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    # Prefer strong cipher suites
-    ctx.set_ciphers("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384")
-    return ctx
+        verify_peer_pin(conn.getpeercert(binary_form=True), fingerprint)
+    except (ValueError, ssl.SSLError):
+        conn.close()
+        raise
+    return conn
 
 
-def create_client_ssl_context(
-    pinned_fingerprint: Optional[str] = None,
-    verify_cert: bool = False,
-) -> ssl.SSLContext:
-    """Create an SSLContext for Python clients with optional fingerprint verification."""
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    if not verify_cert or pinned_fingerprint:
-        # In trust-on-first-use / pinned fingerprint mode, disable CA tree check
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+def pinned_connection(host: str, port: int, fingerprint: str, timeout: float = 5.0) -> ssl.SSLSocket:
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        return pin_socket(raw, host, fingerprint)
