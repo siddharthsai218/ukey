@@ -33,7 +33,7 @@ if VENV_PYTHON.exists() and Path(sys.executable) != VENV_PYTHON:
 sys.path.insert(0, str(ROOT / "daemon"))
 
 import ukey_config  # noqa: E402
-from ukey_pairing import PairingManager  # noqa: E402
+from ukey_control import ControlError, pairing_request  # noqa: E402
 
 VERSION = "0.1.0"
 
@@ -153,70 +153,31 @@ def cmd_off(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _get_lan_ip() -> str:
-    import socket
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
-    except Exception:
-        return "127.0.0.1"
-
-
 def cmd_pair(args: argparse.Namespace) -> int:
-    force_new = getattr(args, "new", False)
-    pin = None
-    if force_new:
-        resp = _api_call("/api/pin/new", method="POST")
-        if resp and resp.get("status") == "ok":
-            pin = resp.get("pin")
-
-    if pin is None:
-        mgr = PairingManager()
-        pin = mgr.get_or_create_pin(force_new=force_new)
-
-    cfg = ukey_config.load_config()
-    live = _api_call("/api/status") or {}
-    lan_ip = live.get("lan_ip", "127.0.0.1")
-    port = cfg.port
-
-    print("┌────────────────────────────────────────────────────────────┐")
-    print("│                uKey One-Time Phone Pairing                 │")
-    print("├────────────────────────────────────────────────────────────┤")
-    print(f"│  Pairing PIN:  {' '.join(list(pin))}                                 │")
-    print(f"│  Host Target:  {lan_ip}:{port:<43} │")
-    print("│  Validity:     15 minutes (single-use)                     │")
-    print("├────────────────────────────────────────────────────────────┤")
-    print("│  Instructions:                                             │")
-    print("│  1. Open uKey on your Android phone.                       │")
-    print(f"│  2. Ensure Host is set to {lan_ip}:{port}.                │")
-    print(f"│  3. Enter the 6-digit PIN: {pin}                           │")
-    print("│  4. Tap 'Pair with Laptop'.                                │")
-    print("│                                                            │")
-    print("│  Once paired, your phone receives a 256-bit token and will │")
-    print("│  auto-connect in <5ms forever after with ZERO PIN prompts! │")
-    print("└────────────────────────────────────────────────────────────┘")
+    invitation = pairing_request("pair", new=bool(getattr(args, "new", False)))["invitation"]
+    payload = json.dumps(invitation, separators=(",", ":"), ensure_ascii=True)
+    if getattr(args, "json", False):
+        print(payload)
+        return 0
+    if sys.stdout.isatty() and shutil.which("qrencode"):
+        print("Pairing invitation for this laptop:", flush=True)
+        # Feed the invitation via stdin so it never appears in a process listing.
+        try:
+            subprocess.run(["qrencode", "-t", "ANSIUTF8", "-o", "-"], input=payload,
+                           text=True, check=False, timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The manual invitation below is always available.
+    print("Paste the full invitation into the Android app. Keep it private; it expires in 15 minutes.")
+    print(payload)
     return 0
 
 
 def cmd_devices(args: argparse.Namespace) -> int:
-    action = getattr(args, "devices_action", "list")
-    mgr = PairingManager()
-
-    if action == "revoke":
-        dev_id = getattr(args, "device_id", "")
-        if not dev_id:
-            print("ukeyctl: device ID required to revoke", file=sys.stderr)
-            return 1
-        _api_call("/api/devices/revoke", method="POST", data={"id": dev_id})
-        ok = mgr.revoke_device(dev_id)
-        if ok:
-            print(f"[ok] Revoked authorization for device with ID prefix {dev_id!r}")
-        else:
-            print(f"[warn] Device {dev_id!r} not found or already revoked")
+    if getattr(args, "devices_action", None) == "revoke":
+        pairing_request("revoke", id=args.device_id)
+        print("Phone authorization revoked.")
         return 0
-
-    devices = mgr.list_devices()
+    devices = pairing_request("devices")["devices"]
     if not devices:
         print("No paired devices found. Run `ukeyctl pair` to pair an Android phone.")
         return 0
@@ -244,13 +205,12 @@ def cmd_web(_args: argparse.Namespace) -> int:
 def cmd_menu(_args: argparse.Namespace) -> int:
     while True:
         cfg = ukey_config.load_config()
-        mgr = PairingManager()
         api_data = _api_call("/api/status")
 
         is_active = api_data.get("enabled", cfg.enabled) if api_data else cfg.enabled
         is_conn = api_data.get("connected", False) if api_data else False
         peer = api_data.get("peer_ip", "") if api_data else ""
-        paired_count = len(api_data.get("paired_devices", [])) if api_data else mgr.paired_count
+        paired_count = len(api_data.get("paired_devices", [])) if api_data else "unknown"
         service_st = _service_state()
         hid = find_hidraw(cfg.device_name) or "Not created"
 
@@ -269,7 +229,7 @@ def cmd_menu(_args: argparse.Namespace) -> int:
         print("╠══════════════════════════════════════════════════════════════════════╣")
         print("║  [1] Turn ON biometric interception (Active)                         ║")
         print("║  [2] Turn OFF biometric interception (Pause -> 0.0s password mode)   ║")
-        print("║  [3] Generate new pairing PIN                                        ║")
+        print("║  [3] Replace the pairing invitation                                        ║")
         print("║  [4] List paired devices & revoke                                    ║")
         print("║  [5] Open Web Settings Dashboard (http://127.0.0.1:8444)             ║")
         print("║  [6] View live service logs                                          ║")
@@ -291,13 +251,13 @@ def cmd_menu(_args: argparse.Namespace) -> int:
             cmd_off(argparse.Namespace())
             time.sleep(1.2)
         elif choice == "3":
-            cmd_pair(argparse.Namespace(new=True))
+            main(["pair", "--new"])
             input("\nPress Enter to return to menu...")
         elif choice == "4":
-            cmd_devices(argparse.Namespace(devices_action="list"))
+            main(["devices", "list"])
             sub = input("\nEnter device ID to revoke (or Enter to go back): ").strip()
             if sub:
-                cmd_devices(argparse.Namespace(devices_action="revoke", device_id=sub))
+                main(["devices", "revoke", sub])
                 time.sleep(1.5)
         elif choice == "5":
             cmd_web(argparse.Namespace())
@@ -450,8 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
     off_cmd = subparsers.add_parser("off", help="pause biometric interception (direct password fallback)")
     off_cmd.set_defaults(func=cmd_off)
 
-    pair_cmd = subparsers.add_parser("pair", help="show or generate one-time phone pairing PIN")
-    pair_cmd.add_argument("--new", action="store_true", help="generate a fresh PIN")
+    pair_cmd = subparsers.add_parser("pair", help="print the current one-time phone pairing invitation")
+    pair_cmd.add_argument("--new", action="store_true", help="replace the current invitation")
+    pair_cmd.add_argument("--json", action="store_true", help="output only the complete invitation")
     pair_cmd.set_defaults(func=cmd_pair)
 
     devices_cmd = subparsers.add_parser("devices", help="list or revoke authorized phones")
@@ -459,7 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
     dev_list = dev_sub.add_parser("list", help="list authorized devices")
     dev_list.set_defaults(func=cmd_devices)
     dev_revoke = dev_sub.add_parser("revoke", help="revoke device authorization")
-    dev_revoke.add_argument("device_id", help="device ID or prefix to revoke")
+    dev_revoke.add_argument("device_id", help="12-character ID from ukey devices")
     dev_revoke.set_defaults(func=cmd_devices)
     devices_cmd.set_defaults(func=cmd_devices)
 
@@ -494,7 +455,11 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_menu(args)
         parser.print_help()
         return 0
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ControlError as exc:
+        print(f"ukey: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

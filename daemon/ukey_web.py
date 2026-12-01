@@ -4,8 +4,8 @@
 Runs on http://127.0.0.1:8444 to provide a user-friendly settings console on
 the laptop to control:
 - Master toggle (enable / pause biometric approval for assertions)
-- One-time device pairing PIN
-- Authorized paired devices (with revocation)
+- Instructions for pairing with the owner-only terminal command
+- Authorized paired devices
 - Local status and loopback-only controls
 
 Security: Only binds to 127.0.0.1 (local machine). Not accessible over the network.
@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 LOG = logging.getLogger("ukey.web")
 
@@ -176,7 +175,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         <span>Device Pairing</span>
       </div>
       <p style="color:var(--text-muted); font-size:11.5px; margin-bottom:12px;">
-        To pair a new phone, run <code style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">ukeyctl pair</code> in your terminal to generate and view the secure one-time PIN.
+        To pair a new phone, run <code style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">ukey pair</code> in your terminal. Paste the resulting invitation into the Android app.
       </p>
       <div style="font-size:11px; color:var(--text-muted);">
         Connection Target: <code id="hostTarget" style="color:var(--cyan); background:#090d16; padding:2px 6px; border-radius:4px;">127.0.0.1:8443</code>
@@ -190,7 +189,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
         <span id="deviceCount" style="color:var(--text-muted); font-size:11px;">0 Paired</span>
       </div>
       <p style="color:var(--text-muted); font-size:11.5px; margin-bottom:12px;">
-        Paired phones present a device token. Transport is not encrypted; keep the signer on loopback unless you accept that risk.
+        Manage these devices in your terminal with <code>ukey devices</code> and <code>ukey devices revoke ID</code>.
       </p>
       <div id="deviceList">
         <div style="color:var(--text-muted); font-size:11.5px; font-style:italic;">No devices paired yet.</div>
@@ -205,7 +204,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
       <span style="color:var(--cyan); font-size:11px;">127.0.0.1:8444</span>
     </div>
     <p style="color:var(--text-muted); font-size:11.5px;">
-      This page binds to loopback. Pairing, device revocation, and assertion approval are local controls. The signer channel itself is not a hardened transport boundary.
+      This page runs on your laptop. Your Linux user controls pairing and revocation in the terminal. Your phone handles signing approvals.
     </p>
   </div>
 </div>
@@ -256,18 +255,20 @@ function render(data) {
   // Paired Devices
   const deviceList = document.getElementById('deviceList');
   document.getElementById('deviceCount').textContent = `${data.paired_devices.length} Paired`;
+  deviceList.replaceChildren();
   if (data.paired_devices.length === 0) {
-    deviceList.innerHTML = `<div style="color:var(--text-muted); font-size:11.5px; font-style:italic;">No devices paired yet. Pair with the PIN above.</div>`;
-  } else {
-    deviceList.innerHTML = data.paired_devices.map(dev => `
-      <div class="device-item">
-        <div>
-          <div style="font-weight:600; color:#fff;">${dev.device_name}</div>
-          <div class="device-meta">ID: ${dev.id} • Last seen: ${dev.last_seen_at ? new Date(dev.last_seen_at * 1000).toLocaleTimeString() : 'Just now'}</div>
-        </div>
-        <button class="btn-danger" onclick="revokeDevice('${dev.id}')">Revoke</button>
-      </div>
-    `).join('');
+    deviceList.textContent = "No devices paired yet.";
+  }
+  for (const device of data.paired_devices) {
+    const row = document.createElement("div");
+    row.className = "device-item";
+    const label = document.createElement("strong");
+    label.textContent = device.device_name;
+    const details = document.createElement("span");
+    details.className = "device-meta";
+    details.textContent = device.id;
+    row.append(label, details);
+    deviceList.append(row);
   }
 }
 
@@ -281,16 +282,6 @@ async function toggleMaster() {
   fetchStatus();
 }
 
-async function revokeDevice(id) {
-  if (confirm(`Revoke authorization for device ${id}? It will no longer connect without pairing again.`)) {
-    await fetch('/api/devices/revoke', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id })
-    });
-    fetchStatus();
-  }
-}
 
 fetchStatus();
 setInterval(fetchStatus, 2500);
@@ -305,7 +296,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
         # Suppress noisy HTTP request logging
         pass
 
+    def _local_request(self) -> bool:
+        port = self.server.app_server.port
+        if self.headers.get("Host") not in {f"localhost:{port}", f"127.0.0.1:{port}"}:
+            self.send_error(403, "Invalid host")
+            return False
+        return True
+
     def do_GET(self) -> None:
+        if not self._local_request():
+            return
         parsed = urlparse(self.path)
         if parsed.path in ("/", "/index.html"):
             self.send_response(200)
@@ -326,6 +326,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Not Found")
 
     def do_POST(self) -> None:
+        if not self._local_request():
+            return
         parsed = urlparse(self.path)
         server = getattr(self.server, "app_server", None)
         if not server:
@@ -345,32 +347,29 @@ class DashboardHandler(BaseHTTPRequestHandler):
             f"http://127.0.0.1:{server.port}",
             f"http://localhost:{server.port}",
         )
-        if origin and not any(origin.startswith(a) for a in allowed):
+        if origin and origin not in allowed:
             LOG.warning("Rejected CSRF POST with invalid Origin: %s", origin)
             self.send_error(403, "Forbidden: Invalid origin")
             return
-        if referer and not any(referer.startswith(a) for a in allowed):
+        if referer and not any(referer == a or referer.startswith(a + "/") for a in allowed):
             LOG.warning("Rejected CSRF POST with invalid Referer: %s", referer)
             self.send_error(403, "Forbidden: Invalid referer")
             return
 
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-        try:
-            data = json.loads(body) if body else {}
-        except Exception:
-            data = {}
-
         if parsed.path == "/api/toggle":
-            enabled = bool(data.get("enabled", True))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024 or self.headers.get_content_type() != "application/json":
+                    raise ValueError
+                data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+                    raise ValueError
+                enabled = data["enabled"]
+            except (ValueError, UnicodeError, RecursionError):
+                self.send_error(400, "Expected a JSON boolean in enabled")
+                return
             server.set_enabled(enabled)
             self._send_json({"status": "ok", "enabled": enabled})
-            return
-
-        if parsed.path == "/api/devices/revoke":
-            dev_id = str(data.get("id", ""))
-            ok = server.revoke_device(dev_id)
-            self._send_json({"status": "ok", "revoked": ok})
             return
 
         self.send_error(404, "Not Found")
@@ -379,6 +378,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         body = json.dumps(data).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -391,13 +391,11 @@ class UKeyWebServer:
         self,
         get_status_fn: Callable[[], dict[str, Any]],
         set_enabled_fn: Callable[[bool], None],
-        revoke_device_fn: Callable[[str], bool],
         host: str = "127.0.0.1",
         port: int = 8444,
     ) -> None:
         self.get_status_payload = get_status_fn
         self.set_enabled = set_enabled_fn
-        self.revoke_device = revoke_device_fn
         self.host = host
         self.port = port
         self._server: Optional[ThreadingHTTPServer] = None
