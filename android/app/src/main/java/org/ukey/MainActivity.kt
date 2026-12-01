@@ -31,8 +31,7 @@ import org.ukey.crypto.KeystoreManager
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var hostInput: EditText
-    private lateinit var portInput: EditText
+    private val trust by lazy { TrustedLaptop(this) }
     private lateinit var pinInput: EditText
     private lateinit var pinInputRow: LinearLayout
     private lateinit var pairedStatusRow: LinearLayout
@@ -69,15 +68,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setShowWhenLocked(true)
         setTurnScreenOn(true)
 
         setContentView(R.layout.activity_main)
         bindViews()
         keystore = KeystoreManager(applicationContext)
 
-        hostInput.setText(prefs.getString(UKeyService.KEY_HOST, UKeyService.DEFAULT_HOST))
-        portInput.setText(prefs.getInt(UKeyService.KEY_PORT, UKeyService.DEFAULT_PORT).toString())
+        // An upgrade retires the old plaintext transport secrets even before pairing.
+        prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
 
         findViewById<Button>(R.id.connectButton).setOnClickListener {
             startBridge()
@@ -90,9 +88,13 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.logs_cleared, Toast.LENGTH_SHORT).show()
         }
         unpairButton.setOnClickListener {
-            prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
-            updatePairingUi()
-            Toast.makeText(this, "Device unpaired. Enter a PIN from laptop to re-pair.", Toast.LENGTH_SHORT).show()
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Forget this laptop?")
+                .setMessage("You will need a new invitation to reconnect. Site credentials stay on this phone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Forget") { _, _ ->
+                    startService(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_FORGET))
+                }.show()
         }
 
         updatePairingUi()
@@ -106,8 +108,6 @@ class MainActivity : AppCompatActivity() {
             renderConnection(
                 ConnectionSnapshot(
                     phase = ConnectionPhase.DISCONNECTED,
-                    host = hostInput.text.toString(),
-                    port = portInput.text.toString().toIntOrNull() ?: UKeyService.DEFAULT_PORT,
                     detail = getString(R.string.error_bridge_not_running),
                 ),
             )
@@ -136,8 +136,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
-        hostInput = findViewById(R.id.hostInput)
-        portInput = findViewById(R.id.portInput)
         pinInput = findViewById(R.id.pinInput)
         pinInputRow = findViewById(R.id.pinInputRow)
         pairedStatusRow = findViewById(R.id.pairedStatusRow)
@@ -151,7 +149,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePairingUi() {
-        val hasToken = !prefs.getString(UKeyService.KEY_DEVICE_TOKEN, null).isNullOrBlank()
+        val hasToken = trust.laptop != null
         if (hasToken) {
             pinInputRow.visibility = View.GONE
             pairedStatusRow.visibility = View.VISIBLE
@@ -240,36 +238,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge(autoStart: Boolean = false) {
-        val host = hostInput.text.toString().trim()
-        val port = portInput.text.toString().trim().toIntOrNull()
-
-        if (host.isBlank() || host.length > 253 || host.any { it.isWhitespace() || it.code < 0x20 }) {
-            toast("Enter a valid host")
-            return
-        }
-        if (port == null || port !in 1..65535) {
-            toast("Enter a port between 1 and 65535")
-            return
-        }
-
-        prefs.edit()
-            .putString(UKeyService.KEY_HOST, host)
-            .putInt(UKeyService.KEY_PORT, port)
-            .putBoolean(UKeyService.KEY_ENABLED, true)
-            .apply()
-
-        val pin = pinInput.text.toString().trim()
-        val intent = Intent(this, UKeyService::class.java)
-            .setAction(UKeyService.ACTION_CONNECT)
-            .putExtra(UKeyService.EXTRA_HOST, host)
-            .putExtra(UKeyService.EXTRA_PORT, port)
-        if (pin.isNotBlank()) {
-            intent.putExtra(UKeyService.EXTRA_PAIRING_PIN, pin)
-        }
-        ContextCompat.startForegroundService(this, intent)
-
-        if (!autoStart) {
-            hideKeyboard()
+        val invite = pinInput.text.toString().trim()
+        val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+        if (trust.laptop == null) {
+            if (autoStart) return
+            val peer = runCatching { Invitation.parse(invite).laptop }.getOrNull()
+            if (peer == null) {
+                toast("Paste the complete invitation from ukey pair --json")
+                return
+            }
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Pair with ${peer.name}?")
+                .setMessage("Compare this certificate fingerprint with your laptop.\n\n${peer.fingerprint}")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Pair") { _, _ ->
+                    pinInput.text.clear()
+                    ContextCompat.startForegroundService(this, intent.putExtra(UKeyService.EXTRA_INVITATION, invite))
+                    hideKeyboard()
+                }.show()
+        } else {
+            ContextCompat.startForegroundService(this, intent)
         }
     }
 
@@ -282,8 +270,6 @@ class MainActivity : AppCompatActivity() {
         renderConnection(
             ConnectionSnapshot(
                 phase = ConnectionPhase.DISCONNECTED,
-                host = hostInput.text.toString(),
-                port = portInput.text.toString().toIntOrNull() ?: UKeyService.DEFAULT_PORT,
                 detail = "Bridge stopped",
             ),
         )

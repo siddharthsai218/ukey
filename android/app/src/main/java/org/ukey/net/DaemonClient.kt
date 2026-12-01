@@ -31,6 +31,7 @@ import org.ukey.Protocol
 class DaemonClient(
     private val host: String,
     private val port: Int,
+    private val fingerprint: String,
     private val deviceTokenProvider: () -> String?,
     private val pairingPinProvider: () -> String?,
     private val onTokenReceived: (String) -> Unit,
@@ -59,9 +60,11 @@ class DaemonClient(
             var connected = false
             var connectedAtNanos = 0L
             try {
-                val connection = Socket()
+                val connection = PinnedTls.socket(fingerprint)
                 socket = connection
                 connection.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                connection.soTimeout = CONNECT_TIMEOUT_MS
+                connection.startHandshake()
                 connection.tcpNoDelay = true
                 connection.keepAlive = true
                 connected = true
@@ -80,7 +83,7 @@ class DaemonClient(
                     val result = Protocol.parseHandshakeResponse(respRaw)
                     if (!result.success) {
                         onAuthFailed(result.error ?: "unauthorized")
-                        throw IOException("Authentication failed: ${result.error}")
+                        throw AuthenticationRejected("Phone authorization revoked or expired. Pair again.")
                     }
                 } else if (!pin.isNullOrBlank()) {
                     wire.writeMessage(Protocol.pairRequest(pin, model))
@@ -89,11 +92,11 @@ class DaemonClient(
                     val result = Protocol.parseHandshakeResponse(respRaw)
                     if (!result.success || result.token == null) {
                         onAuthFailed(result.error ?: "invalid_pin")
-                        throw IOException("Pairing failed: ${result.error}")
+                        throw AuthenticationRejected("Invitation rejected. Generate a fresh invitation on the laptop.")
                     }
                     onTokenReceived(result.token)
                 } else {
-                    throw IOException("Pairing required: enter 6-digit PIN from laptop")
+                    throw AuthenticationRejected("Pair again with an invitation from your laptop.")
                 }
 
                 BridgeState.setConnection(
@@ -104,6 +107,7 @@ class DaemonClient(
                         detail = "Ready for biometric requests",
                     ),
                 )
+                connection.soTimeout = 0
                 serve(wire)
                 if (!closed) {
                     BridgeState.setConnection(
@@ -128,9 +132,10 @@ class DaemonClient(
                         ),
                     )
                 }
+                if (exc is AuthenticationRejected || exc is javax.net.ssl.SSLHandshakeException) return
             } finally {
                 closeSocket()
-                BridgeState.cancelPending("connection_closed")
+                if (!closed) BridgeState.cancelPending("connection_closed")
             }
 
             if (closed || !currentCoroutineContext().isActive) {
@@ -147,6 +152,8 @@ class DaemonClient(
             backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
         }
     }
+
+    private class AuthenticationRejected(message: String) : IOException(message)
 
     override fun close() {
         closed = true
@@ -169,7 +176,7 @@ class DaemonClient(
         } finally {
             incoming.close()
             handler.cancel()
-            BridgeState.cancelPending("connection_closed")
+            if (!closed) BridgeState.cancelPending("connection_closed")
         }
     }
 

@@ -1,0 +1,33 @@
+package org.ukey.net
+
+import java.security.MessageDigest
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.X509TrustManager
+import org.ukey.crypto.Hex
+
+internal object PinnedTls {
+    fun socket(pin: String): SSLSocket {
+        val expected = Hex.decode(pin.replace(":", "")).also { require(it.size == 32) }
+        val trust = object : X509TrustManager {
+            override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+                throw CertificateException("Client certificates not supported")
+            }
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+                val leaf = chain.firstOrNull() ?: throw CertificateException("Missing laptop certificate")
+                leaf.checkValidity()
+                if (!MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(leaf.encoded))) {
+                    throw CertificateException("Laptop certificate changed. Verify a new invitation on the laptop.")
+                }
+            }
+        }
+        val context = SSLContext.getInstance("TLSv1.3")
+        context.init(null, arrayOf(trust), null)
+        return (context.socketFactory.createSocket() as SSLSocket).apply {
+            enabledProtocols = arrayOf("TLSv1.3")
+        }
+    }
+}

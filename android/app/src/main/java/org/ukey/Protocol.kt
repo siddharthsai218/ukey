@@ -92,11 +92,13 @@ object Protocol {
             .put("cred_id", Hex.encode(info.credId))
             .toString()
 
-    fun signatureResponse(id: Number, rawSignature: ByteArray): String {
+    fun signatureResponse(id: Number, rawSignature: ByteArray, publicKey: java.security.interfaces.ECPublicKey): String {
         require(rawSignature.size == 64) { "raw signature must be 64 bytes" }
         return JSONObject()
             .put("id", id)
             .put("verified", true)
+            .put("pub_key_x", Hex.encode(org.ukey.crypto.EcUtil.coordinate32(publicKey.w.affineX)))
+            .put("pub_key_y", Hex.encode(org.ukey.crypto.EcUtil.coordinate32(publicKey.w.affineY)))
             .put("raw_sig", Hex.encode(rawSignature))
             .toString()
     }

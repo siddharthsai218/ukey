@@ -15,6 +15,7 @@ import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.PrivateKey
+import java.security.interfaces.ECPublicKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.UUID
@@ -164,6 +165,9 @@ class KeystoreManager(context: Context) {
 
         return PreparedSignature(signature, alias, alias != bound && legacyRp == null)
     }
+
+    fun publicKey(alias: String): ECPublicKey = keyStore.getCertificate(alias)?.publicKey as? ECPublicKey
+        ?: throw CredentialException("unknown_credential")
 
     fun linkLegacy(alias: String, rpId: String) {
         if (!bindings.edit().putString(alias, rpId).commit()) throw CredentialException("storage_error")
