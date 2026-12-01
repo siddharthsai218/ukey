@@ -52,6 +52,19 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences(UKeyService.PREFS_NAME, MODE_PRIVATE)
     }
 
+    private val scanner = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val raw = result.data?.getStringExtra("invitation")
+        if (result.resultCode == RESULT_OK && raw != null && trust.laptop == null) {
+            confirmInvitation(raw)
+        } else if (result.data?.hasExtra("error") == true) {
+            toast("Camera unavailable. You can paste the laptop invitation.")
+        }
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scanner.launch(Intent(this, ScanActivity::class.java))
+        else toast("Camera permission was declined. You can paste the laptop invitation.")
+    }
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
@@ -67,12 +80,19 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setTurnScreenOn(true)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         setContentView(R.layout.activity_main)
         bindViews()
         keystore = KeystoreManager(applicationContext)
+        pinInputRow.addView(Button(this).apply {
+            text = "Scan laptop QR code"
+            setOnClickListener {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED) scanner.launch(Intent(this@MainActivity, ScanActivity::class.java))
+                else cameraPermission.launch(Manifest.permission.CAMERA)
+            }
+        }, 0)
 
         // An upgrade retires the old plaintext transport secrets even before pairing.
         prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
@@ -238,27 +258,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge(autoStart: Boolean = false) {
-        val invite = pinInput.text.toString().trim()
-        val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
         if (trust.laptop == null) {
-            if (autoStart) return
-            val peer = runCatching { Invitation.parse(invite).laptop }.getOrNull()
-            if (peer == null) {
-                toast("Paste the complete invitation from ukey pair --json")
-                return
-            }
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle("Pair with ${peer.name}?")
-                .setMessage("Compare this certificate fingerprint with your laptop.\n\n${peer.fingerprint}")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Pair") { _, _ ->
-                    pinInput.text.clear()
-                    ContextCompat.startForegroundService(this, intent.putExtra(UKeyService.EXTRA_INVITATION, invite))
-                    hideKeyboard()
-                }.show()
-        } else {
-            ContextCompat.startForegroundService(this, intent)
+            if (!autoStart) confirmInvitation(pinInput.text.toString().trim())
+            return
         }
+        startConnection(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT))
+    }
+
+    private fun confirmInvitation(raw: String) {
+        if (trust.laptop != null) return
+        val peer = runCatching { Invitation.parse(raw).laptop }.getOrNull()
+        if (peer == null) {
+            toast("Paste the complete invitation from your laptop.")
+            return
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Pair with ${peer.name}?")
+            .setMessage("Check this fingerprint against the laptop before pairing.\n\n${peer.fingerprint}")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Pair") { _, _ ->
+                pinInput.text.clear()
+                startConnection(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+                    .putExtra(UKeyService.EXTRA_INVITATION, raw))
+                hideKeyboard()
+            }.show()
+    }
+
+    private fun startConnection(intent: Intent) {
+        try { ContextCompat.startForegroundService(this, intent) }
+        catch (_: IllegalStateException) { toast("Open uKey in the foreground to reconnect.") }
+        catch (_: SecurityException) { toast("Android could not start the connection. Check app permissions.") }
     }
 
     private fun stopBridge() {
