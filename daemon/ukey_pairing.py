@@ -29,6 +29,25 @@ def synchronized(method):
     return locked
 
 
+def persist_change(method):
+    """Roll back uncommitted state if an atomic write fails before replacement."""
+    @wraps(method)
+    def transaction(self, *args, **kwargs):
+        with self._lock:
+            before = (self._pin, self._pin_created_at, self._failed_pin_attempts,
+                      self._pin_lockout_until, self._paired_devices.copy())
+            try:
+                return method(self, *args, **kwargs)
+            except OSError:
+                (self._pin, self._pin_created_at, self._failed_pin_attempts,
+                 self._pin_lockout_until, self._paired_devices) = before
+                # If replacement already happened, durable state is authoritative.
+                if self.path.exists():
+                    self.load()
+                raise
+    return transaction
+
+
 @dataclass
 class PairedDevice:
     device_name: str
@@ -61,6 +80,11 @@ class PairingManager:
     @synchronized
     def paired_count(self) -> int:
         return len(self._paired_devices)
+
+    @property
+    @synchronized
+    def accepting(self) -> bool:
+        return bool(self._paired_devices or (self._pin and 0 <= time.time() - self._pin_created_at < 900))
 
     @synchronized
     def load(self) -> None:
@@ -95,11 +119,7 @@ class PairingManager:
     @synchronized
     def save(self) -> None:
         """Atomically persist pairing data to disk."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.path.parent.chmod(0o700)
-        except OSError:
-            pass
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         payload = {
             "version": 2,
             "active_pin": self._pin,
@@ -108,31 +128,30 @@ class PairingManager:
             "pin_lockout_until": self._pin_lockout_until,
             "paired_devices": {thash: dev.to_dict() for thash, dev in self._paired_devices.items()},
         }
-        temp_file = tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=str(self.path.parent),
-            delete=False,
-            encoding="utf-8",
-        )
+        temp_path = None
         try:
-            json.dump(payload, temp_file, indent=2)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-            temp_file.close()
-            os.replace(temp_file.name, self.path)
-            os.chmod(self.path, 0o600)  # Private credentials
-        except Exception:
-            if os.path.exists(temp_file.name):
-                os.unlink(temp_file.name)
-            raise
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False, encoding="utf-8") as output:
+                temp_path = Path(output.name)
+                json.dump(payload, output, indent=2)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temp_path, self.path)
+            dir_fd = os.open(self.path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
-    @synchronized
+    @persist_change
     def get_or_create_pin(self, force_new: bool = False) -> str:
         """Return the active single-use invitation, generating one if needed."""
         now = time.time()
         if now < self._pin_lockout_until:
             return ""
-        if force_new or not self._pin or (now - self._pin_created_at > 900):
+        if force_new or not self._pin or not 0 <= now - self._pin_created_at < 900:
             self._pin = secrets.token_hex(16)
             self._pin_created_at = now
             self._failed_pin_attempts = 0
@@ -145,7 +164,7 @@ class PairingManager:
     def hash_token(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-    @synchronized
+    @persist_change
     def pair_with_pin(self, pin: str, device_name: str = "Android Device") -> Optional[str]:
         """Redeem a live invitation and issue an independently revocable device token."""
         now = time.time()
@@ -204,7 +223,7 @@ class PairingManager:
             return True
         return False
 
-    @synchronized
+    @persist_change
     def revoke_device(self, token_prefix: str) -> bool:
         """Revoke authorization for a device by token hash prefix."""
         for thash in list(self._paired_devices.keys()):
@@ -215,7 +234,7 @@ class PairingManager:
                 return True
         return False
 
-    @synchronized
+    @persist_change
     def revoke_all(self) -> None:
         """Revoke all paired devices."""
         self._paired_devices.clear()

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -80,6 +81,14 @@ class TestPairingManager(unittest.TestCase):
         self.assertFalse(upgraded.verify_token(old_token))
         self.assertEqual(upgraded.list_devices(), [])
         self.assertEqual(json.loads(self.pairing_file.read_text())["version"], 2)
+
+    def test_failed_save_does_not_consume_invitation(self) -> None:
+        pin = self.manager.get_or_create_pin()
+        with patch("os.replace", side_effect=OSError("full disk")), self.assertRaises(OSError):
+            self.manager.pair_with_pin(pin)
+        self.assertEqual(self.manager.paired_count, 0)
+        self.assertEqual(self.manager.get_or_create_pin(), pin)
+        self.assertTrue(self.manager.pair_with_pin(pin))
 
     def test_unknown_token_rejection(self) -> None:
         self.assertFalse(self.manager.verify_token("deadbeef" * 8))
