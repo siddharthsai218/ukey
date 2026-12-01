@@ -9,9 +9,9 @@ import javax.net.ssl.X509TrustManager
 import org.ukey.crypto.Hex
 
 internal object PinnedTls {
-    fun socket(pin: String): SSLSocket {
+    internal fun trustManager(pin: String): X509TrustManager {
         val expected = Hex.decode(pin.replace(":", "")).also { require(it.size == 32) }
-        val trust = object : X509TrustManager {
+        return object : X509TrustManager {
             override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
                 throw CertificateException("Client certificates not supported")
@@ -24,8 +24,11 @@ internal object PinnedTls {
                 }
             }
         }
+    }
+
+    fun socket(pin: String): SSLSocket {
         val context = SSLContext.getInstance("TLSv1.3")
-        context.init(null, arrayOf(trust), null)
+        context.init(null, arrayOf(trustManager(pin)), null)
         return (context.socketFactory.createSocket() as SSLSocket).apply {
             enabledProtocols = arrayOf("TLSv1.3")
         }
