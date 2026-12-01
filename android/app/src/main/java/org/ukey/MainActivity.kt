@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pinInputRow: LinearLayout
     private lateinit var pairedStatusRow: LinearLayout
     private lateinit var unpairButton: Button
+    private lateinit var routeButton: Button
     private lateinit var statusPill: TextView
     private lateinit var statusDetail: TextView
     private lateinit var securityWarning: LinearLayout
@@ -97,6 +98,11 @@ class MainActivity : AppCompatActivity() {
         // An upgrade retires the old plaintext transport secrets even before pairing.
         prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
 
+        routeButton = Button(this).apply {
+            text = "Connection options"
+            setOnClickListener { chooseRoute() }
+        }
+        (pairedStatusRow.parent as LinearLayout).addView(routeButton)
         findViewById<Button>(R.id.connectButton).setOnClickListener {
             startBridge()
         }
@@ -170,6 +176,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePairingUi() {
         val hasToken = trust.laptop != null
+        routeButton.visibility = if (hasToken) View.VISIBLE else View.GONE
         if (hasToken) {
             pinInputRow.visibility = View.GONE
             pairedStatusRow.visibility = View.VISIBLE
@@ -218,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         statusPill.setText(label)
         statusPill.setBackgroundResource(background)
 
-        val endpoint = "${snapshot.host}:${snapshot.port}"
+        val endpoint = listOfNotNull(trust.laptop?.name, "${snapshot.host}:${snapshot.port}").joinToString(" · ")
         statusDetail.text = snapshot.detail
             ?.takeIf { it.isNotBlank() }
             ?.let { "$endpoint · $it" }
@@ -262,7 +269,8 @@ class MainActivity : AppCompatActivity() {
             if (!autoStart) confirmInvitation(pinInput.text.toString().trim())
             return
         }
-        startConnection(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT))
+        if (autoStart) startConnection(Intent(this, UKeyService::class.java))
+        else chooseRoute()
     }
 
     private fun confirmInvitation(raw: String) {
@@ -272,16 +280,66 @@ class MainActivity : AppCompatActivity() {
             toast("Paste the complete invitation from your laptop.")
             return
         }
+        fun pair(usb: Boolean) {
+            pinInput.text.clear()
+            val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+                .putExtra(UKeyService.EXTRA_INVITATION, raw).putExtra(UKeyService.EXTRA_USB, usb)
+            startConnection(intent)
+            hideKeyboard()
+        }
         androidx.appcompat.app.AlertDialog.Builder(this)
             .setTitle("Pair with ${peer.name}?")
-            .setMessage("Check this fingerprint against the laptop before pairing.\n\n${peer.fingerprint}")
+            .setMessage("Compare this fingerprint with the one on your laptop.\n\n${peer.fingerprint}")
             .setNegativeButton("Cancel", null)
-            .setPositiveButton("Pair") { _, _ ->
-                pinInput.text.clear()
-                startConnection(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
-                    .putExtra(UKeyService.EXTRA_INVITATION, raw))
-                hideKeyboard()
+            .setNeutralButton("USB tunnel") { _, _ -> pair(true) }
+            .setPositiveButton("Pair") { _, _ -> pair(false) }.show()
+    }
+
+    private fun chooseRoute() {
+        val peer = trust.laptop ?: return
+        val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Connect to ${peer.name}")
+            .setItems(arrayOf("Find on Wi-Fi", "Enter laptop address", "Use USB tunnel")) { _, route ->
+                when (route) {
+                    0 -> startConnection(intent.putExtra(UKeyService.EXTRA_USB, false))
+                    1 -> showEndpointDialog(intent, peer)
+                    2 -> startConnection(intent.putExtra(UKeyService.EXTRA_USB, true))
+                }
             }.show()
+    }
+
+    private fun showEndpointDialog(intent: Intent, peer: Laptop) {
+        val host = EditText(this).apply { setSingleLine(); hint = "Laptop host"; setText(peer.host) }
+        val port = EditText(this).apply {
+            setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "Port"
+            setText(peer.port.toString())
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 8, 32, 8)
+            addView(host)
+            addView(port)
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Laptop address").setView(fields)
+            .setNegativeButton("Cancel", null).setPositiveButton("Connect", null).show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val address = host.text.toString().trim()
+            val number = port.text.toString().toIntOrNull()
+            if (address.length !in 1..253 || !address.matches(Regex("[A-Za-z0-9:.%-]+"))) {
+                host.error = "Enter a hostname or IP address"
+            } else if (number == null || number !in 1..65535) {
+                port.error = "Use a port from 1 to 65535"
+            } else {
+                startConnection(intent.putExtra(UKeyService.EXTRA_ENDPOINT_HOST, address)
+                    .putExtra(UKeyService.EXTRA_ENDPOINT_PORT, number)
+                    .putExtra(UKeyService.EXTRA_USB, false))
+                dialog.dismiss()
+            }
+        }
     }
 
     private fun startConnection(intent: Intent) {

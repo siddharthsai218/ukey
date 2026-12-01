@@ -10,7 +10,7 @@
     <string name="port_hint">8443</string>
     <string name="start_reconnect">Start / Reconnect</string>
     <string name="stop_bridge">Stop</string>
-    <string name="usb_hint">USB: adb reverse tcp:8443 tcp:8443   ·   Wi-Fi: use the Linux host\'s LAN IP</string>
+    <string name="usb_hint">If Wi-Fi discovery is unavailable, use Connection options to enter an address or use a USB tunnel.</string>
 
     <string name="security_warning_title">Device security required</string>
     <string name="security_warning_no_lock">Set a PIN, pattern or password before using uKey.</string>
