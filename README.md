@@ -61,7 +61,7 @@ ukey doctor
 fido2-token -L
 ```
 
-The installer uses sudo for the system packages and device permissions. It starts the daemon under your login account and checks that the local hub and the uKey device are reachable. The installed service uses the USB loopback bridge. An upgrade preserves your stored wireless preference, signing pause, auto-lock setting and credentials. The phone can be disconnected during the device check.
+The installer uses sudo for the system packages and device permissions. It starts the daemon under your login account and checks that the local hub and the uKey device are reachable. A fresh installation starts on USB loopback. Wi-Fi can be enabled from uKey Hub. An upgrade preserves your stored wireless preference, signing pause, auto-lock setting and credentials. The phone can be disconnected during the device check.
 
 In a new terminal, either `ukey` or `ukeyctl` opens the terminal controls. If Fedora cannot find the commands, run `./install.sh --cli-only` and follow the printed PATH instruction. From the checkout, `./scripts/ukey status` also works.
 
@@ -82,7 +82,9 @@ The installer has package branches for Fedora, Debian/Ubuntu, Arch, and openSUSE
 
 ## Pair an Android phone
 
-Install the Android app and Fedora companion from the same revision, then pair over USB. Run `adb reverse tcp:8443 tcp:8443` and `ukey pair --json`. Paste the invitation into the phone app, check the fingerprint against your laptop, and confirm pairing. The phone uses its saved token on subsequent connections. [Upgrade instructions, phone checks and recovery](docs/PHASE_2.md)
+For cable-free pairing, open **uKey Hub** from the Fedora applications menu, turn on **Wi-Fi connection**, and scan the invitation with the Android app. [Wi-Fi setup, fallbacks and physical checks](docs/PHASE_3.md)
+
+For USB, install the Android app and Fedora companion from the same revision. Run `adb reverse tcp:8443 tcp:8443` and `ukey pair --json`. Paste the invitation into the phone app, check the fingerprint against your laptop, and confirm pairing. The phone uses its saved token on subsequent connections. [Upgrade instructions, phone checks and recovery](docs/PHASE_2.md)
 
 ### Local controls
 
@@ -93,7 +95,7 @@ Install the Android app and Fedora companion from the same revision, then pair o
 ./scripts/ukeyctl web           # http://127.0.0.1:8444
 ```
 
-The loopback dashboard shows the daemon state and paired devices. Run `ukey pair` in the terminal to view a short-lived invitation.
+The owner-authenticated hub shows the daemon state and paired devices. Run `ukey pair` in the terminal to view a short-lived invitation.
 
 ---
 
@@ -112,7 +114,7 @@ Linux host
                                         ├─ signer bridge (TLS 1.3 :8443)
                                         └─ local dashboard (:8444)
                                                     ▲
-                                                    │ local loopback (adb reverse)
+                                                    │ pinned TLS over Wi-Fi or USB loopback
                                                     ▼
                                       Android app (hardware signer)
                                         ├─ pairing / token auth
