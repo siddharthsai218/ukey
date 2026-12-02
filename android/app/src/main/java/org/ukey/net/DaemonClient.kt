@@ -22,6 +22,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONObject
 import org.ukey.BridgeState
 import org.ukey.ConnectionPhase
 import org.ukey.ConnectionSnapshot
@@ -43,6 +46,7 @@ internal class DaemonClient(
 ) : Closeable {
     @Volatile private var socket: Socket? = null
     @Volatile private var closed = false
+    private var heartbeat = false
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val discovery = if (discover) LaptopDiscovery(context) else null
     private val wifi = if (usb) null else WifiConnection(context) { lost ->
@@ -149,6 +153,7 @@ internal class DaemonClient(
                 val issued = result.token ?: throw AuthenticationRejected("Laptop did not issue a pairing token.")
                 onTokenReceived(issued)
             }
+            heartbeat = result.heartbeat && !usb
             tls.soTimeout = 0
             return wire
         } catch (failure: Exception) {
@@ -165,6 +170,20 @@ internal class DaemonClient(
 
     private suspend fun serve(wire: JsonWire) = coroutineScope {
         val incoming = Channel<String>(capacity = 1)
+        val lastRead = AtomicLong(System.nanoTime())
+        val probe = if (heartbeat) launch {
+            while (isActive) {
+                delay(4_000)
+                val before = lastRead.get()
+                if (System.nanoTime() - before < 4_000_000_000L) continue
+                wire.writeMessage(JSONObject().put("ping", before).toString())
+                delay(3_000)
+                if (lastRead.get() == before) {
+                    closeSocket()
+                    break
+                }
+            }
+        } else null
         val handler = launch {
             for (message in incoming) {
                 onMessage(message, wire)
@@ -174,9 +193,12 @@ internal class DaemonClient(
         try {
             while (isActive) {
                 val message = wire.readMessage() ?: break
+                lastRead.set(System.nanoTime())
+                if (heartbeat && JSONObject(message).has("pong")) continue
                 incoming.send(message)
             }
         } finally {
+            probe?.cancel()
             incoming.close()
             handler.cancel()
             if (!closed) BridgeState.cancelPending("connection_closed")

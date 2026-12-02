@@ -136,6 +136,8 @@ class SignerBridge:
                     reply = {"status": "error", "error": "unauthorized"}
             else:
                 return
+            if token:
+                reply["heartbeat"] = True
             conn.sendall(json.dumps(reply).encode() + b"\n")
             if not token:
                 return
@@ -212,6 +214,10 @@ class SignerBridge:
                     response = json.loads(line)
                     if not isinstance(response, dict):
                         return
+                    if set(response) == {"ping"} and type(response["ping"]) is int:
+                        with self._tls_io:
+                            conn.sendall(json.dumps({"pong": response["ping"]}).encode() + b"\n")
+                        continue
                     with self._conn_cond:
                         if self._conn is not conn:
                             return

@@ -132,6 +132,7 @@ object Protocol {
 
     data class HandshakeResult(
         val success: Boolean,
+        val heartbeat: Boolean = false,
         val token: String? = null,
         val error: String? = null,
     )
@@ -146,6 +147,7 @@ object Protocol {
         return if (status == "ok") {
             HandshakeResult(
                 success = true,
+                heartbeat = json.optBoolean("heartbeat", false),
                 token = json.optString("token").takeIf { it.isNotBlank() },
             )
         } else {
