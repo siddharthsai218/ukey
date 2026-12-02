@@ -1,5 +1,6 @@
 package org.ukey.net
 
+import android.content.Context
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -13,11 +14,12 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.random.Random
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.ukey.BridgeState
@@ -25,139 +27,140 @@ import org.ukey.ConnectionPhase
 import org.ukey.ConnectionSnapshot
 import org.ukey.Protocol
 
-/**
- * TCP client for the Linux daemon with one-time pairing and instant auto-connect.
- */
-class DaemonClient(
-    private val host: String,
-    private val port: Int,
+internal class DaemonClient(
+    context: Context,
+    private val seed: Endpoint,
+    private val lastVerified: Endpoint?,
+    private val discover: Boolean,
+    private val usb: Boolean,
     private val fingerprint: String,
     private val deviceTokenProvider: () -> String?,
     private val pairingPinProvider: () -> String?,
     private val onTokenReceived: (String) -> Unit,
     private val onAuthFailed: (String) -> Unit,
+    private val onVerifiedEndpoint: (Endpoint) -> Unit,
     private val onMessage: suspend (String, JsonWire) -> Unit,
 ) : Closeable {
-
-    @Volatile
-    private var socket: Socket? = null
-
-    @Volatile
-    private var closed = false
+    @Volatile private var socket: Socket? = null
+    @Volatile private var closed = false
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+    private val discovery = if (discover) LaptopDiscovery(context) else null
+    private val wifi = if (usb) null else WifiConnection(context) { lost ->
+        if (lost) closeSocket()
+        wake.trySend(Unit)
+    }
 
     suspend fun run() {
+        var previous = lastVerified
         var backoffMs = INITIAL_BACKOFF_MS
-        while (currentCoroutineContext().isActive && !closed) {
-            BridgeState.setConnection(
-                ConnectionSnapshot(
-                    phase = ConnectionPhase.CONNECTING,
-                    host = host,
-                    port = port,
-                    detail = "Connecting to daemon",
-                ),
-            )
-
-            var connected = false
-            var connectedAtNanos = 0L
-            try {
-                val connection = PinnedTls.socket(fingerprint)
-                socket = connection
-                connection.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-                connection.soTimeout = CONNECT_TIMEOUT_MS
-                connection.startHandshake()
-                connection.tcpNoDelay = true
-                connection.keepAlive = true
-                connected = true
-                connectedAtNanos = System.nanoTime()
-
-                // Authenticate connection (one-time PIN or instant saved token)
-                val wire = JsonWire(connection.getInputStream(), connection.getOutputStream())
-                val token = deviceTokenProvider()
-                val pin = pairingPinProvider()
-                val model = android.os.Build.MODEL ?: "Android Phone"
-
-                if (!token.isNullOrBlank()) {
-                    wire.writeMessage(Protocol.authRequest(token, model))
-                    val respRaw = wire.readMessage()
-                        ?: throw IOException("Daemon closed connection during auth")
-                    val result = Protocol.parseHandshakeResponse(respRaw)
-                    if (!result.success) {
-                        onAuthFailed(result.error ?: "unauthorized")
-                        throw AuthenticationRejected("Phone authorization revoked or expired. Pair again.")
+        wifi?.start()
+        try {
+            while (currentCoroutineContext().isActive && !closed) {
+                try {
+                    val (endpoint, wire) = coroutineScope {
+                        val scan = async { discovery?.candidates(fingerprint).orEmpty() }
+                        try {
+                            val preferred = if (discover) listOfNotNull(previous, seed) else listOf(seed)
+                            connectFirst(preferred, { scan.await() }, ::authenticate)
+                        } finally {
+                            scan.cancel()
+                        }
                     }
-                } else if (!pin.isNullOrBlank()) {
-                    wire.writeMessage(Protocol.pairRequest(pin, model))
-                    val respRaw = wire.readMessage()
-                        ?: throw IOException("Daemon closed connection during pairing")
-                    val result = Protocol.parseHandshakeResponse(respRaw)
-                    if (!result.success || result.token == null) {
-                        onAuthFailed(result.error ?: "invalid_pin")
-                        throw AuthenticationRejected("Invitation rejected. Generate a fresh invitation on the laptop.")
+                    previous = endpoint
+                    onVerifiedEndpoint(endpoint)
+                    setStatus(ConnectionPhase.CONNECTED, endpoint, "Ready for biometric requests")
+                    backoffMs = INITIAL_BACKOFF_MS
+                    serve(wire)
+                    setStatus(ConnectionPhase.DISCONNECTED, endpoint, "Laptop disconnected")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (rejected: AuthenticationRejected) {
+                    setStatus(ConnectionPhase.DISCONNECTED, seed, rejected.message)
+                    return
+                } catch (exc: Exception) {
+                    val detail = when {
+                        exc is javax.net.ssl.SSLHandshakeException ->
+                            "Laptop certificate did not match or TLS failed. Check the laptop invitation."
+                        discover -> "Laptop unavailable. Check Wi-Fi or try the manual address or USB."
+                        else -> exc.message ?: "Laptop unavailable"
                     }
-                    onTokenReceived(result.token)
-                } else {
-                    throw AuthenticationRejected("Pair again with an invitation from your laptop.")
+                    setStatus(ConnectionPhase.DISCONNECTED, seed, detail)
+                } finally {
+                    closeSocket()
+                    if (!closed) BridgeState.cancelPending("connection_closed")
                 }
-
-                BridgeState.setConnection(
-                    ConnectionSnapshot(
-                        phase = ConnectionPhase.CONNECTED,
-                        host = host,
-                        port = port,
-                        detail = "Ready for biometric requests",
-                    ),
-                )
-                connection.soTimeout = 0
-                serve(wire)
-                if (!closed) {
-                    BridgeState.setConnection(
-                        ConnectionSnapshot(
-                            phase = ConnectionPhase.DISCONNECTED,
-                            host = host,
-                            port = port,
-                            detail = "Daemon disconnected",
-                        ),
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (exc: Exception) {
-                if (!closed) {
-                    BridgeState.setConnection(
-                        ConnectionSnapshot(
-                            phase = ConnectionPhase.DISCONNECTED,
-                            host = host,
-                            port = port,
-                            detail = exc.message ?: exc.javaClass.simpleName,
-                        ),
-                    )
-                }
-                if (exc is AuthenticationRejected || exc is javax.net.ssl.SSLHandshakeException) return
-            } finally {
-                closeSocket()
-                if (!closed) BridgeState.cancelPending("connection_closed")
+                if (closed) break
+                withTimeoutOrNull(backoffMs + Random.nextLong(251)) { wake.receiveCatching() }
+                backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
             }
-
-            if (closed || !currentCoroutineContext().isActive) {
-                break
-            }
-
-            val stableConnection = connected &&
-                System.nanoTime() - connectedAtNanos >= STABLE_CONNECTION_NANOS
-            if (stableConnection) {
-                backoffMs = INITIAL_BACKOFF_MS
-            }
-            val jitter = Random.nextLong(0, 251)
-            delay(backoffMs + jitter)
-            backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+        } finally {
+            wifi?.close()
         }
     }
 
-    private class AuthenticationRejected(message: String) : IOException(message)
+    private fun setStatus(phase: ConnectionPhase, endpoint: Endpoint, detail: String?) {
+        if (!closed) BridgeState.setConnection(ConnectionSnapshot(phase, endpoint.host, endpoint.port, detail))
+    }
+
+    private suspend fun authenticate(endpoint: Endpoint): JsonWire {
+        currentCoroutineContext().ensureActive()
+        if (closed) throw CancellationException("Stopped")
+        setStatus(ConnectionPhase.CONNECTING, endpoint, "Checking the laptop certificate")
+        val raw = Socket()
+        synchronized(this) {
+            if (closed) {
+                raw.close()
+                throw CancellationException("Stopped")
+            }
+            socket = raw
+        }
+        try {
+            val network = wifi?.network?.takeUnless {
+                endpoint.host in setOf("127.0.0.1", "localhost", "::1")
+            }
+            network?.bindSocket(raw)
+            val address = if (network != null) InetSocketAddress(network.getByName(endpoint.host), endpoint.port)
+                else InetSocketAddress(endpoint.host, endpoint.port)
+            raw.connect(address, CONNECT_TIMEOUT_MS)
+            raw.tcpNoDelay = true
+            raw.keepAlive = true
+            val tls = PinnedTls.wrap(raw, endpoint.host, endpoint.port, fingerprint)
+            tls.soTimeout = CONNECT_TIMEOUT_MS
+            tls.startHandshake()
+            // Fetch credentials only after the leaf certificate matches the trusted invitation.
+            val wire = JsonWire(tls.inputStream, tls.outputStream)
+            val token = deviceTokenProvider()
+            val pin = pairingPinProvider()
+            val model = android.os.Build.MODEL ?: "Android Phone"
+            if (!token.isNullOrBlank()) {
+                wire.writeMessage(Protocol.authRequest(token, model))
+            } else if (!pin.isNullOrBlank()) {
+                wire.writeMessage(Protocol.pairRequest(pin, model))
+            } else {
+                throw AuthenticationRejected("Pair again with an invitation from your laptop.")
+            }
+            val response = wire.readMessage() ?: throw IOException("Laptop disconnected during authentication")
+            val result = Protocol.parseHandshakeResponse(response)
+            if (!result.success) {
+                onAuthFailed(result.error ?: "unauthorized")
+                throw AuthenticationRejected("Laptop rejected this phone. Request a new pairing invitation.")
+            }
+            if (token.isNullOrBlank()) {
+                val issued = result.token ?: throw AuthenticationRejected("Laptop did not issue a pairing token.")
+                onTokenReceived(issued)
+            }
+            tls.soTimeout = 0
+            return wire
+        } catch (failure: Exception) {
+            closeSocket()
+            throw failure
+        }
+    }
 
     override fun close() {
-        closed = true
+        synchronized(this) { closed = true }
         closeSocket()
+        wake.close()
     }
 
     private suspend fun serve(wire: JsonWire) = coroutineScope {
@@ -180,7 +183,7 @@ class DaemonClient(
         }
     }
 
-    private fun closeSocket() {
+    @Synchronized private fun closeSocket() {
         val current = socket
         socket = null
         try {
@@ -191,10 +194,9 @@ class DaemonClient(
     }
 
     companion object {
-        private const val CONNECT_TIMEOUT_MS = 5_000
+        private const val CONNECT_TIMEOUT_MS = 2_500
         private const val INITIAL_BACKOFF_MS = 1_000L
-        private const val MAX_BACKOFF_MS = 30_000L
-        private const val STABLE_CONNECTION_NANOS = 5_000_000_000L
+        private const val MAX_BACKOFF_MS = 5_000L
     }
 }
 

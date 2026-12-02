@@ -1,5 +1,6 @@
 package org.ukey.net
 
+import java.net.Socket
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -26,10 +27,10 @@ internal object PinnedTls {
         }
     }
 
-    fun socket(pin: String): SSLSocket {
+    fun wrap(raw: Socket, host: String, port: Int, pin: String): SSLSocket {
         val context = SSLContext.getInstance("TLSv1.3")
         context.init(null, arrayOf(trustManager(pin)), null)
-        return (context.socketFactory.createSocket() as SSLSocket).apply {
+        return (context.socketFactory.createSocket(raw, host, port, true) as SSLSocket).apply {
             enabledProtocols = arrayOf("TLSv1.3")
         }
     }

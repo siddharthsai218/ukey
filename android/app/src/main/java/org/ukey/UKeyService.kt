@@ -25,17 +25,11 @@ import org.ukey.crypto.CredentialException
 import org.ukey.crypto.Ceremony
 import org.ukey.crypto.Hex
 import org.ukey.crypto.KeystoreManager
+import org.ukey.net.Endpoint
 import org.ukey.net.DaemonClient
 import org.ukey.net.JsonWire
 
-/**
- * Foreground service that owns the reverse-tunneled TCP connection.
- *
- * It handles MakeCredential without user interaction, and routes assertion and
- * attestation requests through BridgeState to MainActivity for BiometricPrompt.
- * If the activity is not resumed, a high-priority notification asks the user to
- * open the app; background activity starts are deliberately not attempted.
- */
+/** Keeps the paired TLS connection active and routes requests to the biometric approval UI. */
 class UKeyService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,8 +46,8 @@ class UKeyService : Service() {
     private val trust by lazy { TrustedLaptop(this) }
     @Volatile private var generation = 0L
     private var currentPeer: Laptop? = null
-
-
+    private var currentOverride: Endpoint? = null
+    private var currentUsb = false
 
     override fun onCreate() {
         super.onCreate()
@@ -107,7 +101,17 @@ class UKeyService : Service() {
                     return START_NOT_STICKY
                 }
                 prefs().edit().putBoolean(KEY_ENABLED, true).apply()
-                connect(peer, invitation?.secret, intent.getBooleanExtra(EXTRA_USB, false))
+                val usb = intent.getBooleanExtra(EXTRA_USB, false)
+                val manual = if (!usb && intent.hasExtra(EXTRA_ENDPOINT_HOST)) {
+                    runCatching {
+                        Endpoint(intent.getStringExtra(EXTRA_ENDPOINT_HOST).orEmpty().trim(),
+                            intent.getIntExtra(EXTRA_ENDPOINT_PORT, peer.port))
+                    }.getOrElse {
+                        BridgeState.setConnection(ConnectionSnapshot(detail = "Enter a valid laptop address and port."))
+                        return START_NOT_STICKY
+                    }
+                } else null
+                connect(peer, invitation?.secret, usb, manual)
             }
 
             else -> {
@@ -116,7 +120,8 @@ class UKeyService : Service() {
                     shutDown()
                     return START_NOT_STICKY
                 }
-                connect(peer, null, prefs().getBoolean(KEY_USB, false))
+                connect(peer, null, prefs().getBoolean(KEY_USB, false),
+                    readEndpoint(peer, KEY_ENDPOINT_HOST, KEY_ENDPOINT_PORT))
             }
         }
         return START_STICKY
@@ -134,13 +139,24 @@ class UKeyService : Service() {
         super.onDestroy()
     }
 
-    private fun connect(peer: Laptop, secret: String?, usb: Boolean) {
-        val host = if (usb) DEFAULT_HOST else peer.host
-        val port = peer.port
-        prefs().edit().putBoolean(KEY_USB, usb).apply()
-        if (secret == null && currentPeer == peer && currentHost == host && connectionJob?.isActive == true) {
-            return
+    private fun readEndpoint(peer: Laptop, hostKey: String, portKey: String): Endpoint? {
+        val p = prefs()
+        if (p.getString("${hostKey}_fp", null) != peer.fingerprint) return null
+        return p.getString(hostKey, null)?.let { host ->
+            runCatching { Endpoint(host, p.getInt(portKey, peer.port)) }.getOrNull()
         }
+    }
+
+    private fun connect(peer: Laptop, secret: String?, usb: Boolean, manual: Endpoint?) {
+        val seed = if (usb) Endpoint(DEFAULT_HOST, peer.port) else manual ?: Endpoint(peer.host, peer.port)
+        val host = seed.host
+        val port = seed.port
+        prefs().edit().putBoolean(KEY_USB, usb)
+            .putString(KEY_ENDPOINT_HOST, manual?.host)
+            .putString("${KEY_ENDPOINT_HOST}_fp", peer.fingerprint)
+            .putInt(KEY_ENDPOINT_PORT, manual?.port ?: peer.port).apply()
+        if (secret == null && currentPeer == peer && currentUsb == usb &&
+            currentOverride == manual && connectionJob?.isActive == true) return
 
         val previousJob = connectionJob
         previousJob?.cancel()
@@ -150,13 +166,18 @@ class UKeyService : Service() {
         BridgeState.cancelPending("connection_restarted")
 
         currentPeer = peer
+        currentUsb = usb
+        currentOverride = manual
         val session = ++generation
         currentHost = host
         currentPort = port
         var inviteSecret = secret
         val newClient = DaemonClient(
-            host = host,
-            port = port,
+            context = applicationContext,
+            seed = seed,
+            lastVerified = readEndpoint(peer, KEY_LAST_HOST, KEY_LAST_PORT),
+            discover = !usb && manual == null,
+            usb = usb,
             fingerprint = peer.fingerprint,
             deviceTokenProvider = { if (session == generation && inviteSecret == null) trust.token(peer) else null },
             pairingPinProvider = { inviteSecret.takeIf { session == generation } },
@@ -170,6 +191,13 @@ class UKeyService : Service() {
             onAuthFailed = { error ->
                 if (session == generation && error == "unauthorized") {
                     BridgeState.setConnection(ConnectionSnapshot(host = host, port = port, detail = "Laptop revoked this phone. Pair again."))
+                }
+            },
+            onVerifiedEndpoint = { endpoint ->
+                if (session == generation && !usb) {
+                    prefs().edit().putString(KEY_LAST_HOST, endpoint.host)
+                        .putInt(KEY_LAST_PORT, endpoint.port)
+                        .putString("${KEY_LAST_HOST}_fp", peer.fingerprint).apply()
                 }
             },
             onMessage = { message, wire ->
@@ -288,9 +316,6 @@ class UKeyService : Service() {
         }
     }
 
-    private fun isValidEndpoint(host: String, port: Int): Boolean =
-        host.isNotBlank() && host.length <= 253 && port in 1..65535
-
     private fun prefs() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
 
     private fun createNotificationChannels() {
@@ -342,17 +367,7 @@ class UKeyService : Service() {
             ConnectionPhase.CONNECTING -> "uKey Bridge: Connecting…"
             ConnectionPhase.DISCONNECTED -> "uKey Bridge: Disconnected"
         }
-        val detail = snapshot.detail?.takeIf { it.isNotBlank() }
-        val text = buildString {
-            append(snapshot.host)
-            append(':')
-            append(snapshot.port)
-            if (detail != null) {
-                append(" · ")
-                append(detail)
-            }
-        }
-
+        val text = "Open uKey for connection details."
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -458,6 +473,12 @@ class UKeyService : Service() {
         const val EXTRA_INVITATION = "org.ukey.extra.INVITATION"
         const val EXTRA_USB = "org.ukey.extra.USB"
         const val KEY_USB = "usb"
+        const val EXTRA_ENDPOINT_HOST = "org.ukey.extra.ENDPOINT_HOST"
+        const val EXTRA_ENDPOINT_PORT = "org.ukey.extra.ENDPOINT_PORT"
+        const val KEY_ENDPOINT_HOST = "manual_host"
+        const val KEY_ENDPOINT_PORT = "manual_port"
+        private const val KEY_LAST_HOST = "last_verified_host"
+        private const val KEY_LAST_PORT = "last_verified_port"
         const val EXTRA_HOST = "org.ukey.extra.HOST"
         const val EXTRA_PORT = "org.ukey.extra.PORT"
         const val EXTRA_PAIRING_PIN = "org.ukey.extra.PAIRING_PIN"
