@@ -16,7 +16,7 @@
     <h1>Laptop hub</h1>
     <p id="message" class="message" role="status" aria-live="polite"></p>
     <section id="locked" class="panel unlock"><h2>Open your private controls</h2>
-      <p>Run this command in your laptop terminal to open an authenticated session.</p>
+      <p>Open <strong>uKey Hub</strong> in your applications menu, or launch it from a terminal.</p>
       <code>ukey hub</code>
       <p>For a browser link you can open manually, use <code>ukey hub --print-url</code>.</p>
       <noscript>Enable JavaScript or use the terminal controls with <code>ukey menu</code>.</noscript>
@@ -35,6 +35,8 @@
           <canvas id="qr" width="300" height="300" aria-label="Phone pairing QR code"></canvas>
           <div><p id="scanHelp">Scan in the uKey Android app, or enter the invitation manually.</p>
             <p class="muted">Only share this invitation with your phone. It works once and expires after 15 minutes.</p>
+            <p>Compare this laptop fingerprint with the one on your phone.</p>
+            <code id="fingerprint"></code>
             <details id="manual"><summary>Manual invitation</summary>
               <textarea id="invitation" rows="5" readonly aria-label="Manual pairing invitation"></textarea>
               <button id="copy" type="button">Copy invitation</button>

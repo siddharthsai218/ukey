@@ -161,6 +161,8 @@ function showInvite(result) {
   }
   byId("scanHelp").textContent = matrix ? "Scan in the uKey Android app, or enter the invitation manually."
     : "Copy the invitation and paste it into the uKey Android app.";
+  if (!lastStatus.wireless) byId("scanHelp").textContent = "This invitation uses USB. For cable-free pairing, turn Wi-Fi connection on and create a new invitation.";
+  byId("fingerprint").textContent = result.invitation.fp;
   byId("invitation").value = JSON.stringify(result.invitation);
   byId("manual").open = !matrix;
   byId("invite").hidden = false;
