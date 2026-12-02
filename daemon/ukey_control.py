@@ -80,10 +80,15 @@ class _Handler(socketserver.StreamRequestHandler):
 
 class PairingControl:
     def __init__(self, create_invitation: Callable, revoke_signer: Callable, list_devices: Callable,
-                 directory: Path | None = None) -> None:
+                 directory: Path | None = None, *, status: Callable | None = None,
+                 set_enabled: Callable | None = None, set_auto_lock: Callable | None = None,
+                 set_wireless: Callable | None = None, browser_link: Callable | None = None) -> None:
         self.invite = create_invitation
         self.revoke = revoke_signer
         self.devices = list_devices
+        self.status = status
+        self.settings = {"toggle": set_enabled, "auto-lock": set_auto_lock, "wireless": set_wireless}
+        self.browser_link = browser_link
         self.directory = directory or control_directory()
         self._server = None
         self._lockfile = None
@@ -91,6 +96,16 @@ class PairingControl:
 
     def dispatch(self, request: dict) -> dict:
         action = request.get("action")
+        if action == "browser" and self.browser_link:
+            return {"url": self.browser_link()}
+        if action == "status" and self.status:
+            return self.status()
+        if isinstance(action, str) and action in self.settings:
+            value = request.get("enabled")
+            if type(value) is not bool or self.settings[action] is None:
+                raise ControlError("Expected an available setting and a boolean value")
+            self.settings[action](value)
+            return {"enabled": value}
         if action == "pair":
             rotate = request.get("new", False)
             if type(rotate) is not bool:

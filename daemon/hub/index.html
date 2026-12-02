@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>uKey · Laptop hub</title>
+  <link rel="stylesheet" href="/hub.css">
+  <script defer src="/hub.js"></script>
+</head>
+<body>
+  <header class="mast wrap"><span class="brand"><b aria-hidden="true">u</b> uKey</span>
+    <span class="host" id="host">Local controls</span>
+    <button id="logout" class="quiet" type="button" hidden>Lock hub</button>
+  </header>
+  <main class="wrap">
+    <h1>Laptop hub</h1>
+    <p id="message" class="message" role="status" aria-live="polite"></p>
+    <section id="locked" class="panel unlock"><h2>Open your private controls</h2>
+      <p>Run this command in your laptop terminal to open an authenticated session.</p>
+      <code>ukey hub</code>
+      <p>For a browser link you can open manually, use <code>ukey hub --print-url</code>.</p>
+      <noscript>Enable JavaScript or use the terminal controls with <code>ukey menu</code>.</noscript>
+    </section>
+    <div id="controls" hidden>
+      <section class="summary">
+        <div><p class="label">Phone connection</p><h2 id="connection">Checking connection…</h2>
+          <p id="connectionDetail"></p></div>
+        <div class="actions"><button id="pair" class="primary" type="button">Pair a phone</button>
+          <button id="refresh" type="button">Refresh status</button></div>
+      </section>
+      <section id="invite" class="panel invite" aria-labelledby="inviteTitle" hidden>
+        <div class="panel-title"><h2 id="inviteTitle" tabindex="-1">Pair with this laptop</h2>
+          <button id="closeInvite" class="quiet" type="button">Hide invitation</button></div>
+        <div class="invite-body">
+          <canvas id="qr" width="300" height="300" aria-label="Phone pairing QR code"></canvas>
+          <div><p id="scanHelp">Scan in the uKey Android app, or enter the invitation manually.</p>
+            <p class="muted">Only share this invitation with your phone. It works once and expires after 15 minutes.</p>
+            <details id="manual"><summary>Manual invitation</summary>
+              <textarea id="invitation" rows="5" readonly aria-label="Manual pairing invitation"></textarea>
+              <button id="copy" type="button">Copy invitation</button>
+            </details>
+          </div>
+        </div>
+      </section>
+      <div class="grid">
+        <section class="panel"><h2>Approval settings</h2>
+          <div class="row"><div><h3>Phone approvals</h3><p>Allow this laptop to request signatures.</p></div>
+            <button id="signing" role="switch" aria-label="Phone approvals" aria-checked="false" type="button">Off</button></div>
+          <div class="row"><div><h3>Wi-Fi connection</h3><p id="wifiHelp">Connect your paired phone over the local network.</p></div>
+            <button id="wireless" role="switch" aria-label="Wi-Fi connection" aria-checked="false" type="button">Off</button></div>
+          <div class="row"><div><h3>Lock on disconnect</h3><p id="lockHelp">Lock the desktop if the phone disconnects.</p></div>
+            <button id="autoLock" role="switch" aria-label="Lock on disconnect" aria-checked="false" type="button">Off</button></div>
+        </section>
+        <section class="panel"><h2>Paired phones</h2><p class="muted">Revoke a phone to disconnect it and require a new pairing invitation.</p>
+          <ul id="devices" class="devices"></ul></section>
+      </div>
+      <section class="panel info"><h2>Connection details</h2><dl>
+        <div><dt>Device interface</dt><dd id="deviceName">—</dd></div>
+        <div><dt>Signer endpoint</dt><dd id="endpoint">—</dd></div>
+        <div><dt>Local discovery</dt><dd id="discovery">—</dd></div>
+      </dl><details><summary>Connection troubleshooting</summary>
+        <p>If the network isolates devices, switch Wi-Fi off here and use the USB bridge. Connect an authorized USB debugging cable, then forward the port from your laptop.</p>
+        <code id="usbCommand"></code>
+        <p>Open <code>ukey doctor</code> to check the service and virtual device. A changed laptop certificate needs a new invitation from this hub.</p>
+      </details></section>
+    </div>
+  </main>
+</body>
+</html>

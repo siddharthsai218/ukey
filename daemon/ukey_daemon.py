@@ -42,6 +42,7 @@ import ukey_config
 from ukey_es256 import registration_data, verified_signature
 from ukey_bridge import SignerBridge, SignerCancelled, SignerError
 from ukey_control import PairingControl
+from ukey_discovery import lan_address as get_primary_ip
 from ukey_pairing import PairingManager
 from ukey_web import UKeyWebServer
 
@@ -763,19 +764,6 @@ def find_hidraw_for_name(name: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def get_primary_ip() -> str:
-    """Determine the primary local LAN IP address of this machine."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-    except Exception:
-        ip = "127.0.0.1"
-    finally:
-        s.close()
-    return ip
-
-
 def detect_host_biometric() -> Optional[str]:
     """Check if the Linux host has a local hardware fingerprint sensor via fprintd."""
     try:
@@ -810,6 +798,7 @@ class UKeyDaemon:
         config_file = Path(getattr(args, "config", None) or ukey_config.config_path()).expanduser()
         self.pairing_manager = PairingManager(os.environ.get("UKEY_PAIRING_PATH") or
                                               config_file.with_name("pairing.json"))
+        self._settings_lock = threading.RLock()
         self.device = UhidDevice(path=args.uhid, name=args.device_name)
         self.signer = SignerBridge(
             args.listen_host,
@@ -826,13 +815,11 @@ class UKeyDaemon:
         )
         self.control = PairingControl(
             self.create_invitation, self.revoke_signer, self.pairing_manager.list_devices,
+            status=self._get_web_status, set_enabled=self._set_web_enabled,
+            set_auto_lock=self._set_web_auto_lock, set_wireless=self._set_wireless,
+            browser_link=lambda: self.web_server.issue_link(),
         )
-        self.web_server = UKeyWebServer(
-            get_status_fn=self._get_web_status,
-            set_enabled_fn=self._set_web_enabled,
-            host="127.0.0.1",
-            port=8444,
-        )
+        self.web_server = UKeyWebServer(self.control)
         self.channels: set[int] = set()
         self.pending: dict[int, dict[str, Any]] = {}
         self.stop_event = threading.Event()
@@ -847,6 +834,23 @@ class UKeyDaemon:
         self._auto_lock_done = False
         self._signer_seen = False
         self._shutting_down = False
+
+    def _discovery_status(self):
+        return {"wireless": bool(self.args.wireless),
+                "discovery": self.signer.publisher.status if self.args.wireless else "off"}
+
+    def _set_wireless(self, enabled):
+        with self._settings_lock:
+            previous = self.signer.host
+            host = "0.0.0.0" if enabled else "127.0.0.1"
+            self.signer.rebind(host)
+            try:
+                self._persist_setting("wireless", enabled)
+            except Exception:
+                self.signer.rebind(previous)
+                raise
+            self.args.listen_host = host
+            self.args.wireless = enabled
 
     def create_invitation(self, force_new: bool = False) -> dict[str, Any]:
         pin = self.pairing_manager.get_or_create_pin(force_new)
@@ -953,6 +957,10 @@ class UKeyDaemon:
 
     def _get_web_status(self) -> dict[str, Any]:
         return {
+            **self._discovery_status(),
+            "hostname": socket.gethostname(),
+            "hub_port": self.web_server.port if self.web_server.server else None,
+            "auto_lock_grace_seconds": self.auto_lock_grace_seconds,
             "status": "active" if self.enabled else "paused",
             "enabled": self.enabled,
             "connected": self.signer.connected,
@@ -965,16 +973,23 @@ class UKeyDaemon:
             "device_name": self.args.device_name,
         }
 
+    def _persist_setting(self, key: str, value: bool) -> None:
+        path = getattr(self.args, "config", None)
+        data = ukey_config.load_config(path).to_dict()
+        data[key] = value
+        ukey_config.save_config(data, path)
+
     def _set_web_enabled(self, enabled: bool) -> None:
-        self.enabled = enabled
-        try:
-            cfg = ukey_config.load_config(getattr(self.args, "config", None))
-            data = cfg.to_dict()
-            data["enabled"] = enabled
-            ukey_config.save_config(data, getattr(self.args, "config", None))
-            LOG.info("uKey biometric interception set to: %s", "ACTIVE" if enabled else "PAUSED")
-        except Exception as exc:
-            LOG.warning("Could not persist enabled state to config: %s", exc)
+        with self._settings_lock:
+            self._persist_setting("enabled", enabled)
+            self.enabled = enabled
+
+    def _set_web_auto_lock(self, enabled: bool) -> None:
+        with self._settings_lock:
+            self._persist_setting("auto_lock", enabled)
+            self.auto_lock = enabled
+            if not enabled:
+                self._cancel_auto_lock()
 
     def _cancel_auto_lock(self) -> None:
         with self._auto_lock_cond:
