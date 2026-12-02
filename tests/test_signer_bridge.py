@@ -148,6 +148,20 @@ class TestSignerBridgeHandshake(unittest.TestCase):
                 result.result(3)
             self.assertFalse(self.bridge.connected)
 
+    def test_wifi_probe_does_not_complete_a_pending_request(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        token = self.pairing.pair_with_pin(self.pairing.get_or_create_pin(), "phone")
+        with connect_client(self.bridge) as client, client.makefile("rb") as stream, ThreadPoolExecutor(1) as pool:
+            client.sendall(json.dumps({"action": "auth", "token": token}).encode() + b"\n")
+            self.assertTrue(json.loads(stream.readline())["heartbeat"])
+            future = pool.submit(self.bridge.request, {"action": "test"}, threading.Event(), lambda: None, 3)
+            request = json.loads(stream.readline())
+            client.sendall(b'{"ping":123}\n')
+            self.assertEqual(json.loads(stream.readline()), {"pong": 123})
+            self.assertFalse(future.done())
+            client.sendall(json.dumps({"id": request["id"], "value": True}).encode() + b"\n")
+            self.assertTrue(future.result(3)["value"])
+
     def test_invalid_token_rejected(self) -> None:
         client = connect_client(self.bridge)
         try:
