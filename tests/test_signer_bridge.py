@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "daemon"))
 
+from bridge_fixture import connect_client
 from ukey_pairing import PairingManager
 from ukey_daemon import (
     SignerBridge,
@@ -31,18 +32,13 @@ class TestSignerBridgeHandshake(unittest.TestCase):
         self.pairing_file = self.temp_dir / "pairing.json"
         self.pairing = PairingManager(path=self.pairing_file)
 
-        # Allocate an ephemeral port for testing
-        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        temp_sock.bind(("127.0.0.1", 0))
-        self.port = temp_sock.getsockname()[1]
-        temp_sock.close()
-
         self.bridge = SignerBridge(
             host="127.0.0.1",
-            port=self.port,
+            port=0,
             pairing_manager=self.pairing,
         )
         self.bridge.start()
+        self.pairing.get_or_create_pin()
 
     def tearDown(self) -> None:
         self.bridge.stop()
@@ -50,7 +46,7 @@ class TestSignerBridgeHandshake(unittest.TestCase):
 
     def test_unauthenticated_client_rejected_and_dropped(self) -> None:
         """Unauthenticated clients that send no handshake or credentials are rejected and dropped."""
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        client = connect_client(self.bridge)
         try:
             # Client sends nothing; bridge should drop it after handshake timeout
             time.sleep(3.2)
@@ -60,7 +56,7 @@ class TestSignerBridgeHandshake(unittest.TestCase):
 
     def test_successful_pairing_handshake(self) -> None:
         pin = self.pairing.get_or_create_pin()
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        client = connect_client(self.bridge)
         try:
             payload = json.dumps({"action": "pair", "pin": pin, "device_name": "Pixel 7"}).encode() + b"\n"
             client.sendall(payload)
@@ -81,7 +77,7 @@ class TestSignerBridgeHandshake(unittest.TestCase):
 
     def test_invalid_pin_rejected_and_dropped(self) -> None:
         self.pairing.get_or_create_pin()
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        client = connect_client(self.bridge)
         try:
             payload = json.dumps({"action": "pair", "pin": "000000", "device_name": "Rogue Phone"}).encode() + b"\n"
             client.sendall(payload)
@@ -103,7 +99,7 @@ class TestSignerBridgeHandshake(unittest.TestCase):
         token = self.pairing.pair_with_pin(pin, device_name="Galaxy S24")
         self.assertIsNotNone(token)
 
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        client = connect_client(self.bridge)
         try:
             payload = json.dumps({"action": "auth", "token": token, "device_name": "Galaxy S24"}).encode() + b"\n"
             client.sendall(payload)
@@ -118,8 +114,56 @@ class TestSignerBridgeHandshake(unittest.TestCase):
         finally:
             client.close()
 
+    def test_revoke_terminates_authenticated_request(self) -> None:
+        token = self.pairing.pair_with_pin(self.pairing.get_or_create_pin(), "phone")
+        with connect_client(self.bridge) as client, client.makefile("rb") as stream:
+            client.sendall(json.dumps({"action": "auth", "token": token}).encode() + b"\n")
+            self.assertEqual(json.loads(stream.readline())["status"], "ok")
+            self.assertTrue(self.bridge.revoke(self.pairing.list_devices()[0]["id"]))
+            self.assertEqual(stream.readline(), b"")
+            self.assertFalse(self.pairing.verify_token(token))
+
+    def test_certificate_change_rejected(self) -> None:
+        import ssl
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            connect_client(self.bridge, "00" * 32)
+        self.assertFalse(self.bridge.connected)
+
+    def test_signed_request_and_cancel_use_only_the_current_session(self) -> None:
+        from ukey_bridge import SignerCancelled
+        from concurrent.futures import ThreadPoolExecutor
+        cancel = threading.Event()
+        token = self.pairing.pair_with_pin(self.pairing.get_or_create_pin(), "phone")
+        with connect_client(self.bridge) as client, client.makefile("rb") as stream, ThreadPoolExecutor(1) as pool:
+            client.sendall(json.dumps({"action":"auth","token":token}).encode() + b"\n")
+            self.assertEqual(json.loads(stream.readline())["status"], "ok")
+            result = pool.submit(self.bridge.request, {"action":"test"}, cancel, lambda: None, 2)
+            request = json.loads(stream.readline())
+            client.sendall(json.dumps({"id":request["id"],"result":"approved"}).encode() + b"\n")
+            self.assertEqual(result.result(3)["result"], "approved")
+            result = pool.submit(self.bridge.request, {"action":"test"}, cancel, lambda: None, 2)
+            json.loads(stream.readline())
+            cancel.set()
+            with self.assertRaises(SignerCancelled):
+                result.result(3)
+            self.assertFalse(self.bridge.connected)
+
+    def test_wifi_probe_does_not_complete_a_pending_request(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        token = self.pairing.pair_with_pin(self.pairing.get_or_create_pin(), "phone")
+        with connect_client(self.bridge) as client, client.makefile("rb") as stream, ThreadPoolExecutor(1) as pool:
+            client.sendall(json.dumps({"action": "auth", "token": token}).encode() + b"\n")
+            self.assertTrue(json.loads(stream.readline())["heartbeat"])
+            future = pool.submit(self.bridge.request, {"action": "test"}, threading.Event(), lambda: None, 3)
+            request = json.loads(stream.readline())
+            client.sendall(b'{"ping":123}\n')
+            self.assertEqual(json.loads(stream.readline()), {"pong": 123})
+            self.assertFalse(future.done())
+            client.sendall(json.dumps({"id": request["id"], "value": True}).encode() + b"\n")
+            self.assertTrue(future.result(3)["value"])
+
     def test_invalid_token_rejected(self) -> None:
-        client = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
+        client = connect_client(self.bridge)
         try:
             payload = json.dumps({"action": "auth", "token": "invalid" * 8, "device_name": "Hacker Phone"}).encode() + b"\n"
             client.sendall(payload)

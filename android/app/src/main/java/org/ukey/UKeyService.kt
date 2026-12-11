@@ -22,19 +22,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.ukey.crypto.CredentialException
+import org.ukey.crypto.Ceremony
 import org.ukey.crypto.Hex
 import org.ukey.crypto.KeystoreManager
+import org.ukey.net.Endpoint
 import org.ukey.net.DaemonClient
 import org.ukey.net.JsonWire
 
-/**
- * Foreground service that owns the reverse-tunneled TCP connection.
- *
- * It handles MakeCredential without user interaction, and routes assertion and
- * attestation requests through BridgeState to MainActivity for BiometricPrompt.
- * If the activity is not resumed, a high-priority notification asks the user to
- * open the app; background activity starts are deliberately not attempted.
- */
+/** Keeps the paired TLS connection active and routes requests to the biometric approval UI. */
 class UKeyService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -48,10 +43,17 @@ class UKeyService : Service() {
 
     private var currentHost = DEFAULT_HOST
     private var currentPort = DEFAULT_PORT
+    private val trust by lazy { TrustedLaptop(this) }
+    @Volatile private var generation = 0L
+    private var currentPeer: Laptop? = null
+    private var currentOverride: Endpoint? = null
+    private var currentUsb = false
 
     override fun onCreate() {
         super.onCreate()
+        prefs().edit().remove(KEY_DEVICE_TOKEN).remove(KEY_PAIRING_PIN).apply()
         keystore = KeystoreManager(applicationContext)
+        keystore.cleanInterruptedEnrollments()
         createNotificationChannels()
         startForegroundInternal(
             ConnectionSnapshot(
@@ -72,7 +74,7 @@ class UKeyService : Service() {
                 if (challenge == null) {
                     cancelAuthNotification()
                 } else if (!BridgeState.isUiResumed) {
-                    showAuthNotification(challenge)
+                    showAuthNotification()
                 }
             }
         }
@@ -80,56 +82,46 @@ class UKeyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> {
+            ACTION_FORGET, ACTION_STOP -> {
+                synchronized(this) {
+                    generation++
+                    if (intent?.action == ACTION_FORGET) trust.forget()
+                }
                 prefs().edit().putBoolean(KEY_ENABLED, false).apply()
                 shutDown()
                 return START_NOT_STICKY
             }
 
             ACTION_CONNECT -> {
-                val host = intent.getStringExtra(EXTRA_HOST)
-                    ?: prefs().getString(KEY_HOST, DEFAULT_HOST)
-                    ?: DEFAULT_HOST
-                val port = intent.getIntExtra(
-                    EXTRA_PORT,
-                    prefs().getInt(KEY_PORT, DEFAULT_PORT),
-                )
-                val pin = intent.getStringExtra(EXTRA_PAIRING_PIN)
-                if (!isValidEndpoint(host, port)) {
-                    BridgeState.setConnection(
-                        ConnectionSnapshot(
-                            phase = ConnectionPhase.DISCONNECTED,
-                            host = host,
-                            port = port,
-                            detail = "Invalid host or port",
-                        ),
-                    )
-                    return START_STICKY
+                val raw = intent.getStringExtra(EXTRA_INVITATION)
+                val invitation = raw?.let { runCatching { Invitation.parse(it) }.getOrNull() }
+                val peer = invitation?.laptop ?: trust.laptop
+                if (peer == null || (raw != null && invitation == null)) {
+                    shutDown()
+                    return START_NOT_STICKY
                 }
-                val editor = prefs().edit()
-                    .putString(KEY_HOST, host)
-                    .putInt(KEY_PORT, port)
-                    .putBoolean(KEY_ENABLED, true)
-                if (!pin.isNullOrBlank()) {
-                    editor.putString(KEY_PAIRING_PIN, pin.trim())
-                }
-                editor.apply()
-                connect(host, port)
+                prefs().edit().putBoolean(KEY_ENABLED, true).apply()
+                val usb = intent.getBooleanExtra(EXTRA_USB, false)
+                val manual = if (!usb && intent.hasExtra(EXTRA_ENDPOINT_HOST)) {
+                    runCatching {
+                        Endpoint(intent.getStringExtra(EXTRA_ENDPOINT_HOST).orEmpty().trim(),
+                            intent.getIntExtra(EXTRA_ENDPOINT_PORT, peer.port))
+                    }.getOrElse {
+                        BridgeState.setConnection(ConnectionSnapshot(detail = "Enter a valid laptop address and port."))
+                        return START_NOT_STICKY
+                    }
+                } else null
+                connect(peer, invitation?.secret, usb, manual)
             }
 
             else -> {
-                if (!prefs().getBoolean(KEY_ENABLED, true)) {
+                val peer = trust.laptop
+                if (peer == null || !prefs().getBoolean(KEY_ENABLED, false)) {
                     shutDown()
                     return START_NOT_STICKY
                 }
-                val host = prefs().getString(KEY_HOST, DEFAULT_HOST) ?: DEFAULT_HOST
-                val port = prefs().getInt(KEY_PORT, DEFAULT_PORT)
-                if (isValidEndpoint(host, port)) {
-                    connect(host, port)
-                } else {
-                    shutDown()
-                    return START_NOT_STICKY
-                }
+                connect(peer, null, prefs().getBoolean(KEY_USB, false),
+                    readEndpoint(peer, KEY_ENDPOINT_HOST, KEY_ENDPOINT_PORT))
             }
         }
         return START_STICKY
@@ -138,6 +130,7 @@ class UKeyService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        generation++
         connectionJob?.cancel()
         client?.close()
         client = null
@@ -146,47 +139,75 @@ class UKeyService : Service() {
         super.onDestroy()
     }
 
-    private fun connect(host: String, port: Int) {
-        if (currentHost == host && currentPort == port && connectionJob?.isActive == true) {
-            return
+    private fun readEndpoint(peer: Laptop, hostKey: String, portKey: String): Endpoint? {
+        val p = prefs()
+        if (p.getString("${hostKey}_fp", null) != peer.fingerprint) return null
+        return p.getString(hostKey, null)?.let { host ->
+            runCatching { Endpoint(host, p.getInt(portKey, peer.port)) }.getOrNull()
         }
+    }
 
-        connectionJob?.cancel()
+    private fun connect(peer: Laptop, secret: String?, usb: Boolean, manual: Endpoint?) {
+        val seed = if (usb) Endpoint(DEFAULT_HOST, peer.port) else manual ?: Endpoint(peer.host, peer.port)
+        val host = seed.host
+        val port = seed.port
+        prefs().edit().putBoolean(KEY_USB, usb)
+            .putString(KEY_ENDPOINT_HOST, manual?.host)
+            .putString("${KEY_ENDPOINT_HOST}_fp", peer.fingerprint)
+            .putInt(KEY_ENDPOINT_PORT, manual?.port ?: peer.port).apply()
+        if (secret == null && currentPeer == peer && currentUsb == usb &&
+            currentOverride == manual && connectionJob?.isActive == true) return
+
+        val previousJob = connectionJob
+        previousJob?.cancel()
         connectionJob = null
         client?.close()
         client = null
         BridgeState.cancelPending("connection_restarted")
 
+        currentPeer = peer
+        currentUsb = usb
+        currentOverride = manual
+        val session = ++generation
         currentHost = host
         currentPort = port
+        var inviteSecret = secret
         val newClient = DaemonClient(
-            host = host,
-            port = port,
-            deviceTokenProvider = { prefs().getString(KEY_DEVICE_TOKEN, null) },
-            pairingPinProvider = { prefs().getString(KEY_PAIRING_PIN, null) },
+            context = applicationContext,
+            seed = seed,
+            lastVerified = readEndpoint(peer, KEY_LAST_HOST, KEY_LAST_PORT),
+            discover = !usb && manual == null,
+            usb = usb,
+            fingerprint = peer.fingerprint,
+            deviceTokenProvider = { if (session == generation && inviteSecret == null) trust.token(peer) else null },
+            pairingPinProvider = { inviteSecret.takeIf { session == generation } },
             onTokenReceived = { token ->
-                prefs().edit()
-                    .putString(KEY_DEVICE_TOKEN, token)
-                    .remove(KEY_PAIRING_PIN)
-                    .apply()
-                Log.i(TAG, "Device paired successfully with daemon; permanent token stored")
+                synchronized(this) {
+                    check(session == generation)
+                    trust.save(peer, token)
+                    inviteSecret = null
+                }
             },
             onAuthFailed = { error ->
-                Log.w(TAG, "Daemon authentication failed: $error")
-                if (error == "unauthorized" || error == "invalid_pin") {
-                    prefs().edit()
-                        .remove(KEY_DEVICE_TOKEN)
-                        .remove(KEY_PAIRING_PIN)
-                        .apply()
+                if (session == generation && error == "unauthorized") {
+                    BridgeState.setConnection(ConnectionSnapshot(host = host, port = port, detail = "Laptop revoked this phone. Pair again."))
+                }
+            },
+            onVerifiedEndpoint = { endpoint ->
+                if (session == generation && !usb) {
+                    prefs().edit().putString(KEY_LAST_HOST, endpoint.host)
+                        .putInt(KEY_LAST_PORT, endpoint.port)
+                        .putString("${KEY_LAST_HOST}_fp", peer.fingerprint).apply()
                 }
             },
             onMessage = { message, wire ->
-                handleMessage(message, wire)
+                if (session == generation) handleMessage(message, wire)
             },
         )
         client = newClient
         connectionJob = serviceScope.launch {
             try {
+                previousJob?.join()
                 newClient.run()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -214,100 +235,65 @@ class UKeyService : Service() {
             return
         }
 
+        var newInfo: org.ukey.crypto.CredentialInfo? = null
+        val label = when {
+            request.action == "make_credential" -> "Register key"
+            request.rpId.startsWith("ssh:") -> "SSH authentication"
+            else -> "Sign in"
+        }
         try {
-            when (request.action) {
-                "make_credential" -> handleMakeCredential(request, wire)
-                "get_assertion" -> handleAuthorization(request, AuthKind.ASSERTION, wire)
-                "attest" -> handleAuthorization(request, AuthKind.ATTESTATION, wire)
-                else -> throw ProtocolException("unsupported_action: ${request.action}")
+            requireStrongBiometric()
+            val challenge = requireNotNull(request.clientHash)
+            val enrolling = request.action == "make_credential"
+            val info = if (enrolling) keystore.createCredential(request.rpId) else null
+            newInfo = info
+            val id = info?.credId ?: requireNotNull(request.credId)
+            val digest = if (info != null) {
+                Ceremony.digest(Ceremony.enrollment(request.rpId, requireNotNull(request.counter),
+                    requireNotNull(request.aaguid), id, info.x, info.y), challenge)
+            } else {
+                Ceremony.verifyAssertion(request.rpId, requireNotNull(request.authData), challenge, requireNotNull(request.digest))
+            }
+            val prepared = keystore.prepareSignature(request.rpId, id)
+            val kind = when {
+                enrolling -> AuthKind.REGISTRATION
+                prepared.needsLegacyBinding -> AuthKind.LINK_LEGACY
+                else -> AuthKind.ASSERTION
+            }
+            val outcome = BridgeState.awaitAuthorization(AuthChallenge(
+                promptIds.incrementAndGet(), kind, request.rpId, Hex.encode(id), prepared.signature, digest,
+            ))
+            when (outcome) {
+                is AuthOutcome.Signed -> {
+                    require(outcome.rawSignature.size == 64)
+                    if (prepared.needsLegacyBinding) keystore.linkLegacy(prepared.alias, request.rpId)
+                    val response = if (info != null) {
+                        Protocol.credentialResponse(request.id, info, outcome.rawSignature)
+                    } else Protocol.signatureResponse(request.id, outcome.rawSignature, keystore.publicKey(prepared.alias))
+                    if (info != null) keystore.commitNew(info.alias)
+                    wire.writeMessage(response)
+                    newInfo = null
+                    BridgeState.record(request.rpId, label, LogOutcome.SUCCESS, "Approved")
+                }
+                AuthOutcome.Cancelled -> {
+                    BridgeState.record(request.rpId, label, LogOutcome.CANCELLED, "Denied")
+                    sendSafely(wire, Protocol.errorResponse(request.id, "user_cancelled"))
+                }
+                is AuthOutcome.Failure -> {
+                    BridgeState.record(request.rpId, label, LogOutcome.ERROR, outcome.message.substringBefore(':'))
+                    if (outcome.message !in INTERNAL_CANCEL_REASONS) {
+                        sendSafely(wire, Protocol.errorResponse(request.id, outcome.message))
+                    }
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exc: Exception) {
-            val message = Protocol.describeError(exc)
-            Log.w(TAG, "${request.action} failed: $message")
-            BridgeState.record(
-                rpId = request.rpId,
-                action = request.actionLabel,
-                outcome = LogOutcome.ERROR,
-                detail = message,
-            )
-            sendSafely(wire, Protocol.errorResponse(request.id, message))
-        }
-    }
-
-    private fun handleMakeCredential(request: SignerRequest, wire: JsonWire) {
-        requireStrongBiometric()
-        val info = keystore.createCredential(request.rpId)
-        Log.i(TAG, "created ${info.securityLevel} credential for ${request.rpId}")
-        BridgeState.record(
-            rpId = request.rpId,
-            action = request.actionLabel,
-            outcome = LogOutcome.SUCCESS,
-            detail = "Credential created (${info.securityLevel})",
-        )
-        wire.writeMessage(Protocol.credentialResponse(request.id, info))
-    }
-
-    private suspend fun handleAuthorization(
-        request: SignerRequest,
-        kind: AuthKind,
-        wire: JsonWire,
-    ) {
-        requireStrongBiometric()
-        val credId = request.credId
-            ?: throw ProtocolException("invalid_request: cred_id is required")
-        val digest = request.digest
-            ?: throw ProtocolException("invalid_request: digest is required")
-
-        val prepared = keystore.prepareSignature(request.rpId, credId, digest)
-        val challenge = AuthChallenge(
-            taskId = request.taskId,
-            kind = kind,
-            rpId = request.rpId,
-            credentialIdHex = Hex.encode(credId),
-            signature = prepared.signature,
-        )
-        val outcome = BridgeState.awaitAuthorization(challenge)
-
-        when (outcome) {
-            is AuthOutcome.Signed -> {
-                if (outcome.rawSignature.size != 64) {
-                    throw CredentialException("signature_error: expected 64 raw bytes")
-                }
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.SUCCESS,
-                    detail = "Authorized",
-                )
-                wire.writeMessage(Protocol.signatureResponse(request.id, outcome.rawSignature))
-            }
-
-            AuthOutcome.Cancelled -> {
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.CANCELLED,
-                    detail = "User cancelled",
-                )
-                wire.writeMessage(Protocol.errorResponse(request.id, "user_cancelled"))
-            }
-
-            is AuthOutcome.Failure -> {
-                // These are connection-lifecycle races, not user-visible
-                // failures. The daemon has already gone away.
-                if (outcome.message in INTERNAL_CANCEL_REASONS) {
-                    return
-                }
-                BridgeState.record(
-                    rpId = request.rpId,
-                    action = request.actionLabel,
-                    outcome = LogOutcome.ERROR,
-                    detail = outcome.message,
-                )
-                wire.writeMessage(Protocol.errorResponse(request.id, outcome.message))
-            }
+            val category = Protocol.describeError(exc).substringBefore(':')
+            BridgeState.record(request.rpId, label, LogOutcome.ERROR, "Failed")
+            sendSafely(wire, Protocol.errorResponse(request.id, category))
+        } finally {
+            newInfo?.let { keystore.discardNew(it.alias) }
         }
     }
 
@@ -329,9 +315,6 @@ class UKeyService : Service() {
             Log.w(TAG, "could not send response: ${exc.message}")
         }
     }
-
-    private fun isValidEndpoint(host: String, port: Int): Boolean =
-        host.isNotBlank() && host.length <= 253 && port in 1..65535
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
 
@@ -384,17 +367,7 @@ class UKeyService : Service() {
             ConnectionPhase.CONNECTING -> "uKey Bridge: Connecting…"
             ConnectionPhase.DISCONNECTED -> "uKey Bridge: Disconnected"
         }
-        val detail = snapshot.detail?.takeIf { it.isNotBlank() }
-        val text = buildString {
-            append(snapshot.host)
-            append(':')
-            append(snapshot.port)
-            if (detail != null) {
-                append(" · ")
-                append(detail)
-            }
-        }
-
+        val text = "Open uKey for connection details."
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -427,7 +400,7 @@ class UKeyService : Service() {
             .build()
     }
 
-    private fun showAuthNotification(challenge: AuthChallenge) {
+    private fun showAuthNotification() {
         val manager = NotificationManagerCompat.from(this)
         if (!manager.areNotificationsEnabled()) {
             return
@@ -446,11 +419,7 @@ class UKeyService : Service() {
         val notification = NotificationCompat.Builder(this, CHANNEL_AUTH)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notification_auth_title))
-            .setContentText(getString(R.string.notification_auth_text, challenge.rpId))
-            .setStyle(
-                NotificationCompat.BigTextStyle()
-                    .bigText(getString(R.string.notification_auth_text, challenge.rpId)),
-            )
+            .setContentText("Open uKey to review a request from your paired laptop.")
             .setContentIntent(openPendingIntent)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
@@ -474,6 +443,7 @@ class UKeyService : Service() {
     }
 
     private fun shutDown() {
+        generation++
         connectionJob?.cancel()
         connectionJob = null
         client?.close()
@@ -485,6 +455,7 @@ class UKeyService : Service() {
     }
 
     companion object {
+        private val promptIds = java.util.concurrent.atomic.AtomicLong()
         private const val TAG = "UKeyService"
 
         const val PREFS_NAME = "ukey_bridge"
@@ -497,7 +468,17 @@ class UKeyService : Service() {
         const val DEFAULT_PORT = 8443
 
         const val ACTION_CONNECT = "org.ukey.action.CONNECT"
+        const val ACTION_FORGET = "org.ukey.action.FORGET"
         const val ACTION_STOP = "org.ukey.action.STOP"
+        const val EXTRA_INVITATION = "org.ukey.extra.INVITATION"
+        const val EXTRA_USB = "org.ukey.extra.USB"
+        const val KEY_USB = "usb"
+        const val EXTRA_ENDPOINT_HOST = "org.ukey.extra.ENDPOINT_HOST"
+        const val EXTRA_ENDPOINT_PORT = "org.ukey.extra.ENDPOINT_PORT"
+        const val KEY_ENDPOINT_HOST = "manual_host"
+        const val KEY_ENDPOINT_PORT = "manual_port"
+        private const val KEY_LAST_HOST = "last_verified_host"
+        private const val KEY_LAST_PORT = "last_verified_port"
         const val EXTRA_HOST = "org.ukey.extra.HOST"
         const val EXTRA_PORT = "org.ukey.extra.PORT"
         const val EXTRA_PAIRING_PIN = "org.ukey.extra.PAIRING_PIN"

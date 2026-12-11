@@ -33,11 +33,16 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import cbor2
 
 import ukey_config
+from ukey_es256 import registration_data, verified_signature
+from ukey_bridge import SignerBridge, SignerCancelled, SignerError
+from ukey_control import PairingControl
+from ukey_discovery import lan_address as get_primary_ip
 from ukey_pairing import PairingManager
 from ukey_web import UKeyWebServer
 
@@ -98,13 +103,14 @@ CTAP2_OK = 0x00
 CTAP2_ERR_INVALID_COMMAND = 0x01
 CTAP2_ERR_INVALID_PARAMETER = 0x02
 CTAP2_ERR_INVALID_LENGTH = 0x03
-CTAP2_ERR_UNSUPPORTED_ALGORITHM = 0x0A
-CTAP2_ERR_UNSUPPORTED_OPTION = 0x0D
-CTAP2_ERR_INVALID_OPTION = 0x0E
-CTAP2_ERR_KEEPALIVE_CANCEL = 0x0F
-CTAP2_ERR_NO_CREDENTIALS = 0x10
+CTAP2_ERR_UNSUPPORTED_ALGORITHM = 0x26
+CTAP2_ERR_OPERATION_DENIED = 0x27
+CTAP2_ERR_UNSUPPORTED_OPTION = 0x2B
+CTAP2_ERR_INVALID_OPTION = 0x2C
+CTAP2_ERR_KEEPALIVE_CANCEL = 0x2D
+CTAP2_ERR_NO_CREDENTIALS = 0x2E
 CTAP2_ERR_CREDENTIAL_EXCLUDED = 0x19
-CTAP2_ERR_REQUEST_TOO_LARGE = 0x1A
+CTAP2_ERR_REQUEST_TOO_LARGE = 0x39
 CTAP2_ERR_OTHER = 0x7F
 
 # Fixed AAGUID for this project. It is intentionally not a FIDO-certified
@@ -224,330 +230,6 @@ class CtapError(Exception):
         self.code = code
 
 
-class SignerError(Exception):
-    pass
-
-
-class SignerCancelled(Exception):
-    pass
-
-
-# ---------------------------------------------------------------------------
-# Signer bridge
-# ---------------------------------------------------------------------------
-
-
-class SignerBridge:
-    """Listens for one signer connection and performs request/response RPC."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        connect_timeout: float = 8.0,
-        pairing_manager: Optional[PairingManager] = None,
-        on_disconnect: Optional[Callable[[], None]] = None,
-        on_connect: Optional[Callable[[], None]] = None,
-    ) -> None:
-        self.host = host
-        self.port = port
-        self.connect_timeout = connect_timeout
-        self.pairing_manager = pairing_manager
-        self.on_disconnect = on_disconnect
-        self.on_connect = on_connect
-        self.peer_ip: str = ""
-        self.peer_device_name: str = ""
-        self._server: Optional[socket.socket] = None
-        self._conn: Optional[socket.socket] = None
-        self._conn_cond = threading.Condition()
-        self._io_lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._request_id = 0
-
-    @property
-    def connected(self) -> bool:
-        with self._conn_cond:
-            return self._conn is not None
-
-    def start(self) -> None:
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind((self.host, self.port))
-        server.listen(2)
-        server.settimeout(0.5)
-        self._server = server
-        self._thread = threading.Thread(target=self._accept_loop, name="signer-accept", daemon=True)
-        self._thread.start()
-        LOG.info("signer socket listening on %s:%d", self.host, self.port)
-
-    def _perform_handshake(self, conn: socket.socket, addr: tuple[str, int]) -> bool:
-        peer_ip, peer_port = addr
-        if self.pairing_manager is None:
-            self.peer_ip = peer_ip
-            self.peer_device_name = "Local / Unrestricted"
-            return True
-
-        buffer = b""
-        start_t = time.monotonic()
-        while b"\n" not in buffer and (time.monotonic() - start_t) < 3.0:
-            try:
-                readable, _, _ = select.select([conn], [], [], 0.5)
-            except (OSError, ValueError):
-                return False
-            if not readable:
-                continue
-            try:
-                chunk = conn.recv(1024)
-            except OSError:
-                return False
-            if not chunk:
-                break
-            buffer += chunk
-            if len(buffer) > 4096:
-                break
-
-        line = buffer.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if not line:
-            LOG.warning("Unauthorized connection from %s:%d dropped: empty handshake", *addr)
-            return False
-
-        try:
-            msg = json.loads(line)
-        except Exception:
-            LOG.warning("Unauthorized connection from %s:%d dropped: malformed handshake payload", *addr)
-            return False
-
-        action = msg.get("action")
-        device_name = str(msg.get("device_name", "Android Phone"))[:64]
-
-        if action == "pair":
-            pin = str(msg.get("pin", "")).strip()
-            token = self.pairing_manager.pair_with_pin(pin, device_name=device_name)
-            if token:
-                self.peer_ip = peer_ip
-                self.peer_device_name = device_name
-                reply = {"status": "ok", "token": token, "message": "paired_successfully"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    return False
-                LOG.info("Pairing successful for '%s' from %s:%d", device_name, *addr)
-                return True
-            else:
-                reply = {"status": "error", "error": "invalid_pin"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    pass
-                LOG.warning("Pairing rejected for '%s' from %s:%d: invalid/expired PIN", device_name, *addr)
-                return False
-
-        elif action == "auth":
-            token = str(msg.get("token", "")).strip()
-            if self.pairing_manager.verify_token(token):
-                self.peer_ip = peer_ip
-                self.peer_device_name = device_name
-                reply = {"status": "ok", "message": "authenticated"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    return False
-                LOG.info("Authorized connection accepted for '%s' from %s:%d", device_name, *addr)
-                return True
-            else:
-                reply = {"status": "error", "error": "unauthorized"}
-                try:
-                    conn.sendall(json.dumps(reply).encode() + b"\n")
-                except OSError:
-                    pass
-                LOG.warning("Unauthorized connection from %s:%d rejected: invalid device token", *addr)
-                return False
-
-        LOG.warning("Unauthorized connection from %s:%d rejected: unexpected action '%s'", *addr, action)
-        return False
-
-    def _accept_loop(self) -> None:
-        assert self._server is not None
-        while not self._stop.is_set():
-            try:
-                conn, addr = self._server.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
-            if not self._perform_handshake(conn, addr):
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
-
-            with self._conn_cond:
-                old = self._conn
-                self._conn = conn
-                self._conn_cond.notify_all()
-            if old is not None:
-                try:
-                    old.close()
-                except OSError:
-                    pass
-            monitor = threading.Thread(
-                target=self._watch_conn,
-                args=(conn,),
-                name="signer-monitor",
-                daemon=True,
-            )
-            monitor.start()
-            LOG.info("signer connected from %s:%d (%s)", addr[0], addr[1], self.peer_device_name or "verified")
-            if self.on_connect is not None:
-                try:
-                    self.on_connect()
-                except Exception as exc:
-                    LOG.error("on_connect callback failed: %s", exc)
-
-    def _watch_conn(self, conn: socket.socket) -> None:
-        """Detect an idle peer disconnect without consuming request data."""
-        while not self._stop.is_set():
-            with self._conn_cond:
-                if self._conn is not conn:
-                    return
-            try:
-                readable, _, _ = select.select([conn], [], [], 0.25)
-            except (OSError, ValueError):
-                self._drop_conn(conn)
-                return
-            if not readable:
-                continue
-            try:
-                data = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
-            except BlockingIOError:
-                continue
-            except OSError:
-                self._drop_conn(conn)
-                return
-            if not data:
-                self._drop_conn(conn)
-                return
-            # If unread data is pending for the request handler, sleep briefly
-            # to avoid a 100% CPU busy-spin while MSG_PEEK sees the buffered byte.
-            time.sleep(0.1)
-
-    def _drop_conn(self, conn: Optional[socket.socket] = None) -> None:
-        with self._conn_cond:
-            if conn is None or self._conn is conn:
-                current = self._conn
-                self._conn = None
-                self.peer_ip = ""
-                self.peer_device_name = ""
-            else:
-                current = None
-            self._conn_cond.notify_all()
-        if current is not None:
-            try:
-                current.close()
-            except OSError:
-                pass
-            if self.on_disconnect is not None:
-                try:
-                    self.on_disconnect()
-                except Exception as exc:
-                    LOG.error("on_disconnect callback failed: %s", exc)
-
-    def _wait_for_conn(
-        self,
-        cancel: threading.Event,
-        keepalive: Callable[[], None],
-    ) -> socket.socket:
-        deadline = time.monotonic() + self.connect_timeout
-        while True:
-            if cancel.is_set():
-                raise SignerCancelled()
-            with self._conn_cond:
-                if self._conn is not None:
-                    return self._conn
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise SignerError("no signer connected")
-                self._conn_cond.wait(min(0.1, remaining))
-            keepalive()
-
-    def request(
-        self,
-        payload: dict[str, Any],
-        cancel: threading.Event,
-        keepalive: Callable[[], None],
-        timeout: float = 30.0,
-    ) -> dict[str, Any]:
-        with self._io_lock:
-            conn = self._wait_for_conn(cancel, keepalive)
-            self._request_id = (self._request_id + 1) & 0xFFFFFFFF
-            request_id = self._request_id
-            message = dict(payload)
-            message["id"] = request_id
-            wire = json.dumps(message, separators=(",", ":")).encode() + b"\n"
-
-            try:
-                conn.sendall(wire)
-            except OSError as exc:
-                self._drop_conn(conn)
-                raise SignerError(f"cannot send to signer: {exc}") from exc
-
-            buffer = b""
-            deadline = time.monotonic() + timeout
-            try:
-                while True:
-                    if cancel.is_set():
-                        raise SignerCancelled()
-                    keepalive()
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise SignerError("timed out waiting for signer")
-                    try:
-                        readable, _, _ = select.select([conn], [], [], min(0.1, remaining))
-                    except (OSError, ValueError) as exc:
-                        raise SignerError(f"signer socket failed: {exc}") from exc
-                    if not readable:
-                        continue
-                    data = conn.recv(65536)
-                    if not data:
-                        raise SignerError("signer disconnected")
-                    buffer += data
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
-                        if not line.strip():
-                            continue
-                        try:
-                            response = json.loads(line)
-                        except json.JSONDecodeError:
-                            LOG.warning("discarding non-JSON signer response")
-                            continue
-                        if response.get("id") != request_id:
-                            LOG.warning("discarding stale signer response id=%r", response.get("id"))
-                            continue
-                        if "error" in response:
-                            raise SignerError(str(response["error"]))
-                        return response
-            except (SignerCancelled, SignerError, OSError):
-                # Closing the connection is the only reliable way to abort a
-                # request that the signer is still processing.
-                self._drop_conn(conn)
-                raise
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-        self._drop_conn()
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-
-
 # ---------------------------------------------------------------------------
 # CTAP2 engine
 # ---------------------------------------------------------------------------
@@ -633,7 +315,7 @@ class Ctap2Engine:
         self.credentials: dict[bytes, Credential] = {}
         self._sign_count = 0
         self._engine_lock = threading.Lock()
-        self._cred_file = cred_file or os.path.expanduser("~/.config/ukey/credentials.json")
+        self._cred_file = cred_file or str(ukey_config.config_path().with_name("credentials.json"))
         self._load_credentials()
 
     def _load_credentials(self) -> None:
@@ -643,12 +325,14 @@ class Ctap2Engine:
             with open(self._cred_file, "r", encoding="utf-8") as f:
                 raw_data = json.load(f)
             if isinstance(raw_data, dict):
-                self._sign_count = int(raw_data.get("sign_count", 0))
+                self._sign_count = raw_data["sign_count"]
+                if type(self._sign_count) is not int or not 0 <= self._sign_count <= 0xFFFFFFFF:
+                    raise ValueError("invalid signature counter")
                 items = raw_data.get("credentials", [])
             elif isinstance(raw_data, list):
                 items = raw_data
             else:
-                items = []
+                raise ValueError("unsupported credential store format")
             for item in items:
                 cid = bytes.fromhex(item["cred_id"])
                 self.credentials[cid] = Credential(
@@ -660,52 +344,54 @@ class Ctap2Engine:
                 )
             LOG.info("Loaded %d credentials (sign_count=%d) from %s", len(self.credentials), self._sign_count, self._cred_file)
         except Exception as exc:
-            LOG.warning("Failed to load credentials from %s: %s", self._cred_file, exc)
+            raise ValueError(f"Cannot read credential store {self._cred_file}; restore a valid copy") from exc
 
     def _save_credentials(self) -> None:
-        try:
-            parent_dir = os.path.dirname(self._cred_file)
-            os.makedirs(parent_dir, exist_ok=True)
+        directory = os.path.dirname(os.path.abspath(self._cred_file))
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        rows = [
+            {"cred_id": c.cred_id.hex(), "rp_id": c.rp_id, "x": c.x.hex(),
+             "y": c.y.hex(), "created_at": c.created_at}
+            for c in self.credentials.values()
+        ]
+        with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False, encoding="utf-8") as pending:
             try:
-                os.chmod(parent_dir, 0o700)
-            except OSError:
-                pass
-            creds_data = []
-            for c in self.credentials.values():
-                creds_data.append(
-                    {
-                        "cred_id": c.cred_id.hex(),
-                        "rp_id": c.rp_id,
-                        "x": c.x.hex() if c.x else "",
-                        "y": c.y.hex() if c.y else "",
-                        "created_at": c.created_at,
-                    }
-                )
-            payload = {
-                "sign_count": self._sign_count,
-                "credentials": creds_data,
-            }
-            temp_file = tempfile.NamedTemporaryFile(
-                mode="w",
-                dir=parent_dir,
-                delete=False,
-                encoding="utf-8",
-            )
-            json.dump(payload, temp_file, indent=2)
-            temp_file.flush()
-            os.fsync(temp_file.fileno())
-            temp_file.close()
-            os.replace(temp_file.name, self._cred_file)
-            os.chmod(self._cred_file, 0o600)
-        except Exception as exc:
-            LOG.warning("Failed to save credentials to %s: %s", self._cred_file, exc)
+                json.dump({"sign_count": self._sign_count, "credentials": rows}, pending)
+                pending.flush()
+                os.fsync(pending.fileno())
+                os.replace(pending.name, self._cred_file)
+                fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                if os.path.exists(pending.name):
+                    os.unlink(pending.name)
 
     def _next_sign_count(self) -> int:
         with self._engine_lock:
-            self._sign_count = (self._sign_count + 1) & 0xFFFFFFFF
-            val = self._sign_count
-        self._save_credentials()
-        return val
+            if self._sign_count == 0xFFFFFFFF:
+                raise CtapError(CTAP2_ERR_OTHER, "signature counter exhausted")
+            self._sign_count += 1
+            self._save_credentials()
+            return self._sign_count
+
+    def _remember(self, credential: Credential) -> None:
+        with self._engine_lock:
+            previous = self.credentials.get(credential.cred_id)
+            if previous is not None and (previous.rp_id != credential.rp_id or
+                    (previous.x and (previous.x, previous.y) != (credential.x, credential.y))):
+                raise CtapError(CTAP2_ERR_OTHER, "credential ID is already bound to another key")
+            self.credentials[credential.cred_id] = credential
+            try:
+                self._save_credentials()
+            except OSError:
+                if previous is None:
+                    self.credentials.pop(credential.cred_id)
+                else:
+                    self.credentials[credential.cred_id] = previous
+                raise
 
     def handle(
         self,
@@ -743,8 +429,7 @@ class Ctap2Engine:
             elif command == CTAP2_CMD_CLIENT_PIN:
                 return bytes([CTAP2_ERR_UNSUPPORTED_OPTION])
             elif command == CTAP2_CMD_RESET:
-                # Phase 1 has no persistent credential database to reset.
-                return bytes([CTAP2_OK])
+                return bytes([CTAP2_ERR_INVALID_COMMAND])
             else:
                 return bytes([CTAP2_ERR_INVALID_COMMAND])
             return bytes([CTAP2_OK]) + cbor2.dumps(result, canonical=True)
@@ -780,6 +465,7 @@ class Ctap2Engine:
         cancel: threading.Event,
         keepalive: Callable[[], None],
     ) -> dict[int, Any]:
+        self._check_approval_allowed(cancel)
         client_hash = _as_bytes(params.get(1), "clientDataHash", 32)
         rp = _as_map(params.get(2), "rp")
         user = _as_map(params.get(3), "user")
@@ -791,8 +477,8 @@ class Ctap2Engine:
         if len(rp_id.encode("utf-8")) > 255:
             raise CtapError(CTAP2_ERR_INVALID_PARAMETER, "rp.id is too long")
         user_id = _as_bytes(user.get("id"), "user.id")
-        if not user_id:
-            raise CtapError(CTAP2_ERR_INVALID_PARAMETER, "user.id must not be empty")
+        if not 1 <= len(user_id) <= 64:
+            raise CtapError(CTAP2_ERR_INVALID_PARAMETER, "user.id must be 1 to 64 bytes")
 
         if not isinstance(algorithms, list) or not algorithms:
             raise CtapError(CTAP2_ERR_INVALID_PARAMETER, "pubKeyCredParams must be a non-empty array")
@@ -806,8 +492,9 @@ class Ctap2Engine:
         if not supported:
             raise CtapError(CTAP2_ERR_UNSUPPORTED_ALGORITHM, "only ES256 (-7) is supported")
 
-        if not isinstance(options, dict):
-            options = {}
+        options = _as_map(options, "options")
+        if "up" in options or 8 in params or 9 in params:
+            raise CtapError(CTAP2_ERR_INVALID_OPTION, "unsupported registration option")
         if options.get("rk") is True:
             raise CtapError(CTAP2_ERR_UNSUPPORTED_OPTION, "resident credentials are not implemented")
 
@@ -818,15 +505,20 @@ class Ctap2Engine:
                 if entry.get("type") != "public-key":
                     continue
                 excluded_id = entry.get("id")
-                if isinstance(excluded_id, bytes) and excluded_id in self.credentials:
+                if (isinstance(excluded_id, bytes) and excluded_id in self.credentials
+                        and self.credentials[excluded_id].rp_id == rp_id):
                     raise CtapError(CTAP2_ERR_CREDENTIAL_EXCLUDED, "credential already exists")
 
         if cancel.is_set():
             raise SignerCancelled()
         keepalive()
+        counter = self._sign_count
         response = self.signer.request(
             {
                 "action": "make_credential",
+                "aaguid": self.aaguid.hex(),
+                "sign_count": counter,
+                "attestation": self.attestation,
                 "rp_id": rp_id,
                 "client_hash": client_hash.hex(),
             },
@@ -842,55 +534,29 @@ class Ctap2Engine:
         if not 1 <= len(cred_id) <= 1023:
             raise CtapError(CTAP2_ERR_OTHER, "signer returned an invalid credential id")
 
-        cose_key = cbor2.dumps(
-            {1: 2, 3: -7, -1: 1, -2: x, -3: y},
-            canonical=True,
-        )
-        rp_id_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
-        auth_data = (
-            rp_id_hash
-            + bytes([0x45])  # UP | UV | AT
-            + struct.pack(">I", self._sign_count)
-            + self.aaguid
-            + struct.pack(">H", len(cred_id))
-            + cred_id
-            + cose_key
-        )
-
-        self.credentials[cred_id] = Credential(
-            cred_id=cred_id,
-            rp_id=rp_id,
-            x=x,
-            y=y,
-            created_at=time.time(),
-        )
-        self._save_credentials()
-        LOG.info("registered credential %s for %s", cred_id.hex()[:16], rp_id)
-
+        auth_data = registration_data(rp_id, counter, self.aaguid, cred_id, x, y)
+        signature = self._verify_approval(response, x, y, auth_data, client_hash)
+        self._check_approval_allowed(cancel)
+        self._remember(Credential(cred_id, rp_id, x, y, time.time()))
         if self.attestation == "none":
-            # Strict CTAP2 "none" attestation: empty attStmt.
             return {1: "none", 2: auth_data, 3: {}}
+        return {1: "packed", 2: auth_data, 3: {"alg": -7, "sig": signature}}
 
-        # Packed self-attestation. This is valid CTAP2 and, unlike "none",
-        # can be printed and verified by libfido2's fido2-cred(1): that tool
-        # calls base64_encode(NULL, 0) for a none attestation and exits with
-        # "output error" before writing any output.
-        attestation_digest = hashlib.sha256(auth_data + client_hash).digest()
-        keepalive()
-        attest_response = self.signer.request(
-            {
-                "action": "attest",
-                "rp_id": rp_id,
-                "cred_id": cred_id.hex(),
-                "digest": attestation_digest.hex(),
-            },
-            cancel,
-            keepalive,
-        )
-        raw_sig = self._hex_bytes(attest_response, "raw_sig")
-        if len(raw_sig) != 64:
-            raise CtapError(CTAP2_ERR_OTHER, "signer returned a non-raw attestation signature")
-        return {1: "packed", 2: auth_data, 3: {"alg": -7, "sig": raw_ecdsa_to_der(raw_sig)}}
+    def _check_approval_allowed(self, cancel: threading.Event) -> None:
+        if cancel.is_set():
+            raise SignerCancelled()
+        if self.is_enabled is not None and not self.is_enabled():
+            raise CtapError(CTAP2_ERR_OPERATION_DENIED, "uKey paused")
+
+    def _verify_approval(self, response: dict[str, Any], x: bytes, y: bytes,
+                         auth_data: bytes, client_hash: bytes) -> bytes:
+        if response.get("verified") is not True:
+            raise CtapError(CTAP2_ERR_OPERATION_DENIED, "phone did not confirm user verification")
+        try:
+            return verified_signature(x, y, hashlib.sha256(auth_data + client_hash).digest(),
+                                      self._hex_field(response, "raw_sig", 64))
+        except ValueError as exc:
+            raise CtapError(CTAP2_ERR_OTHER, "invalid phone signature") from exc
 
     def _get_assertion(
         self,
@@ -906,10 +572,15 @@ class Ctap2Engine:
         client_hash = _as_bytes(params.get(2), "clientDataHash", 32)
         allow_list = params.get(3)
 
+        options = _as_map(params.get(5, {}), "options")
+        if 6 in params or 7 in params:
+            raise CtapError(CTAP2_ERR_INVALID_OPTION, "client PIN is unsupported")
         credential = self._select_credential(rp_id, allow_list)
         if credential is None:
             raise CtapError(CTAP2_ERR_NO_CREDENTIALS, "no matching credential")
 
+        if options.get("up") is False:
+            raise CtapError(CTAP2_ERR_UNSUPPORTED_OPTION, "silent signing is unavailable")
         sign_count = self._next_sign_count()
         rp_id_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
         auth_data = rp_id_hash + bytes([0x05]) + struct.pack(">I", sign_count)  # UP | UV
@@ -921,6 +592,8 @@ class Ctap2Engine:
         response = self.signer.request(
             {
                 "action": "get_assertion",
+                "auth_data": auth_data.hex(),
+                "client_hash": client_hash.hex(),
                 "rp_id": rp_id,
                 "digest": digest.hex(),
                 "cred_id": credential.cred_id.hex(),
@@ -931,15 +604,16 @@ class Ctap2Engine:
         if cancel.is_set():
             raise SignerCancelled()
 
-        raw_sig = self._hex_bytes(response, "raw_sig")
-        if len(raw_sig) != 64:
-            raise CtapError(CTAP2_ERR_OTHER, "signer returned a non-raw ECDSA signature")
-
-        LOG.info("assertion for %s using %s", rp_id, credential.cred_id.hex()[:16])
+        x = credential.x or self._hex_field(response, "pub_key_x", 32)
+        y = credential.y or self._hex_field(response, "pub_key_y", 32)
+        signature = self._verify_approval(response, x, y, auth_data, client_hash)
+        self._check_approval_allowed(cancel)
+        if not credential.x:
+            self._remember(Credential(credential.cred_id, rp_id, x, y, time.time()))
         return {
             1: {"type": "public-key", "id": credential.cred_id},
             2: auth_data,
-            3: raw_ecdsa_to_der(raw_sig),
+            3: signature,
         }
 
     def _select_credential(self, rp_id: str, allow_list: Any) -> Optional[Credential]:
@@ -956,31 +630,21 @@ class Ctap2Engine:
                 if not isinstance(cred_id, bytes):
                     continue
                 credential = self.credentials.get(cred_id)
-                if credential is not None and credential.rp_id == rp_id:
-                    return credential
+                if credential is not None:
+                    if credential.rp_id == rp_id:
+                        return credential
+                    continue
                 # Stateless uKey credential fallback:
                 # If cred_id was created by Android Keystore for this RP, its first 16 bytes match SHA256(rp_id)[:16]
                 if len(cred_id) == 32 and cred_id[:16] == rp_prefix:
-                    cred = Credential(
+                    return Credential(
                         cred_id=cred_id,
                         rp_id=rp_id,
                         x=b"",
                         y=b"",
                         created_at=time.time(),
                     )
-                    self.credentials[cred_id] = cred
-                    self._save_credentials()
-                    LOG.info("re-associated stateless credential %s with %s", cred_id.hex()[:16], rp_id)
-                    return cred
-            return None
-
-        # No allowList: non-resident authenticators technically require one,
-        # but choosing the newest credential for the RP makes hand testing and
-        # tools that omit the list usable.
-        candidates = [c for c in self.credentials.values() if c.rp_id == rp_id]
-        if not candidates:
-            return None
-        return max(candidates, key=lambda c: c.created_at)
+        return None
 
     @staticmethod
     def _hex_bytes(response: dict[str, Any], field: str) -> bytes:
@@ -1100,19 +764,6 @@ def find_hidraw_for_name(name: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def get_primary_ip() -> str:
-    """Determine the primary local LAN IP address of this machine."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-    except Exception:
-        ip = "127.0.0.1"
-    finally:
-        s.close()
-    return ip
-
-
 def detect_host_biometric() -> Optional[str]:
     """Check if the Linux host has a local hardware fingerprint sensor via fprintd."""
     try:
@@ -1144,7 +795,10 @@ class UKeyDaemon:
         self.enabled = bool(getattr(args, "enabled", True))
         self.auto_lock = bool(getattr(args, "auto_lock", False))
         self.auto_lock_grace_seconds = int(getattr(args, "auto_lock_grace_seconds", 5))
-        self.pairing_manager = PairingManager()
+        config_file = Path(getattr(args, "config", None) or ukey_config.config_path()).expanduser()
+        self.pairing_manager = PairingManager(os.environ.get("UKEY_PAIRING_PATH") or
+                                              config_file.with_name("pairing.json"))
+        self._settings_lock = threading.RLock()
         self.device = UhidDevice(path=args.uhid, name=args.device_name)
         self.signer = SignerBridge(
             args.listen_host,
@@ -1156,15 +810,16 @@ class UKeyDaemon:
         self.ctap = Ctap2Engine(
             self.signer,
             attestation=args.attestation,
+            cred_file=str(config_file.with_name("credentials.json")),
             is_enabled=lambda: self.enabled,
         )
-        self.web_server = UKeyWebServer(
-            get_status_fn=self._get_web_status,
-            set_enabled_fn=self._set_web_enabled,
-            revoke_device_fn=self.pairing_manager.revoke_device,
-            host="127.0.0.1",
-            port=8444,
+        self.control = PairingControl(
+            self.create_invitation, self.revoke_signer, self.pairing_manager.list_devices,
+            status=self._get_web_status, set_enabled=self._set_web_enabled,
+            set_auto_lock=self._set_web_auto_lock, set_wireless=self._set_wireless,
+            browser_link=lambda: self.web_server.issue_link(),
         )
+        self.web_server = UKeyWebServer(self.control)
         self.channels: set[int] = set()
         self.pending: dict[int, dict[str, Any]] = {}
         self.stop_event = threading.Event()
@@ -1179,6 +834,38 @@ class UKeyDaemon:
         self._auto_lock_done = False
         self._signer_seen = False
         self._shutting_down = False
+
+    def _discovery_status(self):
+        return {"wireless": bool(self.args.wireless),
+                "discovery": self.signer.publisher.status if self.args.wireless else "off"}
+
+    def _set_wireless(self, enabled):
+        with self._settings_lock:
+            previous = self.signer.host
+            host = "0.0.0.0" if enabled else "127.0.0.1"
+            self.signer.rebind(host)
+            try:
+                self._persist_setting("wireless", enabled)
+            except Exception:
+                self.signer.rebind(previous)
+                raise
+            self.args.listen_host = host
+            self.args.wireless = enabled
+
+    def create_invitation(self, force_new: bool = False) -> dict[str, Any]:
+        pin = self.pairing_manager.get_or_create_pin(force_new)
+        if not pin:
+            raise ValueError("Pairing is temporarily locked. Try again in one minute.")
+        self.signer.open_listener()
+        host = self.args.listen_host
+        return {
+            "v": 1, "ip": get_primary_ip() if host == "0.0.0.0" else host,
+            "port": self.args.port, "pin": pin, "fp": self.signer.fingerprint,
+            "name": socket.gethostname(),
+        }
+
+    def revoke_signer(self, device_id: str) -> bool:
+        return self.signer.revoke(device_id)
 
     def _on_signer_connect(self) -> None:
         with self._auto_lock_cond:
@@ -1270,6 +957,10 @@ class UKeyDaemon:
 
     def _get_web_status(self) -> dict[str, Any]:
         return {
+            **self._discovery_status(),
+            "hostname": socket.gethostname(),
+            "hub_port": self.web_server.port if self.web_server.server else None,
+            "auto_lock_grace_seconds": self.auto_lock_grace_seconds,
             "status": "active" if self.enabled else "paused",
             "enabled": self.enabled,
             "connected": self.signer.connected,
@@ -1282,16 +973,23 @@ class UKeyDaemon:
             "device_name": self.args.device_name,
         }
 
+    def _persist_setting(self, key: str, value: bool) -> None:
+        path = getattr(self.args, "config", None)
+        data = ukey_config.load_config(path).to_dict()
+        data[key] = value
+        ukey_config.save_config(data, path)
+
     def _set_web_enabled(self, enabled: bool) -> None:
-        self.enabled = enabled
-        try:
-            cfg = ukey_config.load_config(getattr(self.args, "config", None))
-            data = cfg.to_dict()
-            data["enabled"] = enabled
-            ukey_config.save_config(data, getattr(self.args, "config", None))
-            LOG.info("uKey biometric interception set to: %s", "ACTIVE" if enabled else "PAUSED")
-        except Exception as exc:
-            LOG.warning("Could not persist enabled state to config: %s", exc)
+        with self._settings_lock:
+            self._persist_setting("enabled", enabled)
+            self.enabled = enabled
+
+    def _set_web_auto_lock(self, enabled: bool) -> None:
+        with self._settings_lock:
+            self._persist_setting("auto_lock", enabled)
+            self.auto_lock = enabled
+            if not enabled:
+                self._cancel_auto_lock()
 
     def _cancel_auto_lock(self) -> None:
         with self._auto_lock_cond:
@@ -1329,15 +1027,17 @@ class UKeyDaemon:
         else:
             LOG.info("Host has no built-in fingerprint sensor; uKey Android StrongBox bridge is primary authenticator")
 
-        self.signer.start()
-        self.web_server.start()
         try:
             self.device.open()
-        except OSError as exc:
-            LOG.error("cannot open %s: %s", self.args.uhid, exc)
-            LOG.error("run setup_udev.sh first, or check that CONFIG_UHID is enabled")
+            self.signer.start()
+            self.control.start()
+            self.web_server.start()
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            LOG.error("Cannot start uKey: %s", exc)
             self.web_server.stop()
+            self.control.stop()
             self.signer.stop()
+            self.device.close()
             return 1
 
         LOG.info("virtual FIDO2 authenticator created")
@@ -1374,6 +1074,7 @@ class UKeyDaemon:
                 self._shutting_down = True
             self._cancel_auto_lock()
             self.web_server.stop()
+            self.control.stop()
             self.device.close()
             self.signer.stop()
             LOG.info("uKey daemon stopped")

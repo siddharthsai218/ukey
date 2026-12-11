@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: ["main", "phase-1/fedora-install"]
+    branches: ["main", "phase-1/fedora-install", "phase-2/secure-pairing", "phase-3/wifi-hub"]
   pull_request:
 
 jobs:
@@ -19,11 +19,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
-        run: python -m pip install --upgrade pip cbor2
+        run: python -m pip install -r requirements.txt "fido2>=2,<3"
       - name: Compile
-        run: python -m py_compile daemon/ukey_daemon.py daemon/ukey_config.py daemon/mock_signer.py scripts/ukeyctl
+        run: python -m py_compile daemon/*.py scripts/ukeyctl
       - name: Unit tests
         run: python -m unittest discover -s tests -v
+
+  android:
+    name: Android unit tests and debug APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
   shell-and-unit:
     name: Shell and systemd checks

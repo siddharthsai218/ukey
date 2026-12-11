@@ -20,6 +20,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "daemon"))
 
+import json
+from bridge_fixture import connect_client
 import ukey_daemon as daemon_mod  # noqa: E402
 
 
@@ -46,6 +48,8 @@ class AutoLockTests(unittest.TestCase):
             {
                 "PATH": f"{self.fake_bin}:{os.environ.get('PATH', '')}",
                 "UKEY_LOGINCTL_LOG": str(self.log_path),
+                "UKEY_CONFIG": str(self.temp_path / "config.json"),
+                "UKEY_PAIRING_PATH": str(self.temp_path / "pairing.json"),
             },
             clear=False,
         )
@@ -148,13 +152,18 @@ class AutoLockTests(unittest.TestCase):
 class SignerBridgeTests(unittest.TestCase):
     def start_bridge(self) -> tuple[daemon_mod.SignerBridge, list[str]]:
         events: list[str] = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        manager = daemon_mod.PairingManager(Path(directory.name) / "pairing.json")
         bridge = daemon_mod.SignerBridge(
             "127.0.0.1",
             0,
+            pairing_manager=manager,
             on_connect=lambda: events.append("connect"),
             on_disconnect=lambda: events.append("disconnect"),
         )
         bridge.start()
+        self.token = manager.pair_with_pin(manager.get_or_create_pin(), "Test phone")
         self.addCleanup(bridge.stop)
         return bridge, events
 
@@ -167,13 +176,16 @@ class SignerBridgeTests(unittest.TestCase):
             time.sleep(0.02)
         return predicate()
 
-    def port(self, bridge: daemon_mod.SignerBridge) -> int:
-        assert bridge._server is not None
-        return bridge._server.getsockname()[1]
+    def connect(self, bridge):
+        client = connect_client(bridge)
+        client.sendall(json.dumps({"action": "auth", "token": self.token}).encode() + b"\n")
+        with client.makefile("rb") as stream:
+            self.assertEqual(json.loads(stream.readline())["status"], "ok")
+        return client
 
     def test_idle_disconnect_is_detected(self) -> None:
         bridge, events = self.start_bridge()
-        client = socket.create_connection(("127.0.0.1", self.port(bridge)), timeout=2)
+        client = self.connect(bridge)
         self.addCleanup(client.close)
         self.assertTrue(self.wait_for(lambda: "connect" in events))
         self.assertTrue(bridge.connected)
@@ -184,11 +196,11 @@ class SignerBridgeTests(unittest.TestCase):
 
     def test_replacement_connection_is_a_reconnect_not_a_disconnect(self) -> None:
         bridge, events = self.start_bridge()
-        first = socket.create_connection(("127.0.0.1", self.port(bridge)), timeout=2)
+        first = self.connect(bridge)
         self.addCleanup(first.close)
         self.assertTrue(self.wait_for(lambda: events.count("connect") == 1))
 
-        second = socket.create_connection(("127.0.0.1", self.port(bridge)), timeout=2)
+        second = self.connect(bridge)
         self.addCleanup(second.close)
         self.assertTrue(self.wait_for(lambda: events.count("connect") == 2))
         self.assertEqual(events.count("disconnect"), 0)

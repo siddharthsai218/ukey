@@ -26,12 +26,13 @@ data class ConnectionSnapshot(
 
 enum class AuthKind {
     ASSERTION,
-    ATTESTATION,
+    REGISTRATION,
+    LINK_LEGACY,
 }
 
 /**
  * A biometric request waiting for MainActivity. The Signature has already been
- * initialized with the hardware-backed key and fed the 32-byte host digest.
+ * initialized with this credential. Its digest is fed after biometric approval.
  */
 data class AuthChallenge(
     val taskId: Long,
@@ -39,6 +40,7 @@ data class AuthChallenge(
     val rpId: String,
     val credentialIdHex: String,
     val signature: Signature,
+    val digest: ByteArray,
 )
 
 sealed class AuthOutcome {

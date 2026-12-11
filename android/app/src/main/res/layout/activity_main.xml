@@ -70,82 +70,6 @@
             android:text="@string/connection_section" />
 
         <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:baselineAligned="false"
-            android:orientation="horizontal">
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/host_label"
-                    android:textColor="@color/ink_secondary"
-                    android:textSize="11sp" />
-
-                <EditText
-                    android:id="@+id/hostInput"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="5dp"
-                    android:background="@drawable/bg_input"
-                    android:hint="@string/host_hint"
-                    android:importantForAutofill="no"
-                    android:inputType="textUri"
-                    android:maxLines="1"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:selectAllOnFocus="true"
-                    android:singleLine="true"
-                    android:textColor="@color/ink"
-                    android:textColorHint="@color/ink_muted"
-                    android:textSize="14sp" />
-            </LinearLayout>
-
-            <Space
-                android:layout_width="12dp"
-                android:layout_height="1dp" />
-
-            <LinearLayout
-                android:layout_width="94dp"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/port_label"
-                    android:textColor="@color/ink_secondary"
-                    android:textSize="11sp" />
-
-                <EditText
-                    android:id="@+id/portInput"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="5dp"
-                    android:background="@drawable/bg_input"
-                    android:hint="@string/port_hint"
-                    android:importantForAutofill="no"
-                    android:inputType="number"
-                    android:maxLength="5"
-                    android:maxLines="1"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:selectAllOnFocus="true"
-                    android:singleLine="true"
-                    android:textColor="@color/ink"
-                    android:textColorHint="@color/ink_muted"
-                    android:textSize="14sp" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <LinearLayout
             android:id="@+id/pairingContainer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -161,7 +85,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Pairing PIN (6 digits from laptop)"
+                    android:text="Laptop invitation"
                     android:textColor="@color/ink_secondary"
                     android:textSize="11sp" />
 
@@ -171,10 +95,11 @@
                     android:layout_height="44dp"
                     android:layout_marginTop="4dp"
                     android:background="@drawable/bg_input"
-                    android:hint="e.g. 723100 (run ukeyctl pair)"
+                    android:hint="Paste the JSON from ukey pair --json"
                     android:importantForAutofill="no"
-                    android:inputType="number"
-                    android:maxLength="6"
+                    android:inputType="textPassword|textNoSuggestions"
+                    android:saveEnabled="false"
+                    android:maxLength="2048"
                     android:maxLines="1"
                     android:paddingStart="12dp"
                     android:paddingEnd="12dp"
@@ -196,7 +121,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="✓ Paired (Instant Auto-Connect Active)"
+                    android:text="Paired laptop"
                     android:textColor="#059669"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -210,7 +135,7 @@
                     android:minHeight="0dp"
                     android:paddingStart="8dp"
                     android:paddingEnd="8dp"
-                    android:text="Re-pair"
+                    android:text="Forget laptop"
                     android:textAllCaps="false"
                     android:textColor="@color/ink_secondary"
                     android:textSize="11sp" />

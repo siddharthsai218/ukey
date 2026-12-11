@@ -31,12 +31,12 @@ import org.ukey.crypto.KeystoreManager
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var hostInput: EditText
-    private lateinit var portInput: EditText
+    private val trust by lazy { TrustedLaptop(this) }
     private lateinit var pinInput: EditText
     private lateinit var pinInputRow: LinearLayout
     private lateinit var pairedStatusRow: LinearLayout
     private lateinit var unpairButton: Button
+    private lateinit var routeButton: Button
     private lateinit var statusPill: TextView
     private lateinit var statusDetail: TextView
     private lateinit var securityWarning: LinearLayout
@@ -51,6 +51,19 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy {
         getSharedPreferences(UKeyService.PREFS_NAME, MODE_PRIVATE)
+    }
+
+    private val scanner = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val raw = result.data?.getStringExtra("invitation")
+        if (result.resultCode == RESULT_OK && raw != null && trust.laptop == null) {
+            confirmInvitation(raw)
+        } else if (result.data?.hasExtra("error") == true) {
+            toast("Camera unavailable. You can paste the laptop invitation.")
+        }
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) scanner.launch(Intent(this, ScanActivity::class.java))
+        else toast("Camera permission was declined. You can paste the laptop invitation.")
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
@@ -68,17 +81,28 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setShowWhenLocked(true)
-        setTurnScreenOn(true)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         setContentView(R.layout.activity_main)
         bindViews()
         keystore = KeystoreManager(applicationContext)
+        pinInputRow.addView(Button(this).apply {
+            text = "Scan laptop QR code"
+            setOnClickListener {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED) scanner.launch(Intent(this@MainActivity, ScanActivity::class.java))
+                else cameraPermission.launch(Manifest.permission.CAMERA)
+            }
+        }, 0)
 
-        hostInput.setText(prefs.getString(UKeyService.KEY_HOST, UKeyService.DEFAULT_HOST))
-        portInput.setText(prefs.getInt(UKeyService.KEY_PORT, UKeyService.DEFAULT_PORT).toString())
+        // An upgrade retires the old plaintext transport secrets even before pairing.
+        prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
 
+        routeButton = Button(this).apply {
+            text = "Connection options"
+            setOnClickListener { chooseRoute() }
+        }
+        (pairedStatusRow.parent as LinearLayout).addView(routeButton)
         findViewById<Button>(R.id.connectButton).setOnClickListener {
             startBridge()
         }
@@ -90,9 +114,13 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.logs_cleared, Toast.LENGTH_SHORT).show()
         }
         unpairButton.setOnClickListener {
-            prefs.edit().remove(UKeyService.KEY_DEVICE_TOKEN).remove(UKeyService.KEY_PAIRING_PIN).apply()
-            updatePairingUi()
-            Toast.makeText(this, "Device unpaired. Enter a PIN from laptop to re-pair.", Toast.LENGTH_SHORT).show()
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Forget this laptop?")
+                .setMessage("You will need a new invitation to reconnect. Site credentials stay on this phone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Forget") { _, _ ->
+                    startService(Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_FORGET))
+                }.show()
         }
 
         updatePairingUi()
@@ -106,8 +134,6 @@ class MainActivity : AppCompatActivity() {
             renderConnection(
                 ConnectionSnapshot(
                     phase = ConnectionPhase.DISCONNECTED,
-                    host = hostInput.text.toString(),
-                    port = portInput.text.toString().toIntOrNull() ?: UKeyService.DEFAULT_PORT,
                     detail = getString(R.string.error_bridge_not_running),
                 ),
             )
@@ -136,8 +162,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindViews() {
-        hostInput = findViewById(R.id.hostInput)
-        portInput = findViewById(R.id.portInput)
         pinInput = findViewById(R.id.pinInput)
         pinInputRow = findViewById(R.id.pinInputRow)
         pairedStatusRow = findViewById(R.id.pairedStatusRow)
@@ -151,7 +175,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePairingUi() {
-        val hasToken = !prefs.getString(UKeyService.KEY_DEVICE_TOKEN, null).isNullOrBlank()
+        val hasToken = trust.laptop != null
+        routeButton.visibility = if (hasToken) View.VISIBLE else View.GONE
         if (hasToken) {
             pinInputRow.visibility = View.GONE
             pairedStatusRow.visibility = View.VISIBLE
@@ -163,7 +188,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun observeBridgeState() {
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch {
                     BridgeState.connection.collect { snapshot ->
                         renderConnection(snapshot)
@@ -200,7 +225,7 @@ class MainActivity : AppCompatActivity() {
         statusPill.setText(label)
         statusPill.setBackgroundResource(background)
 
-        val endpoint = "${snapshot.host}:${snapshot.port}"
+        val endpoint = listOfNotNull(trust.laptop?.name, "${snapshot.host}:${snapshot.port}").joinToString(" · ")
         statusDetail.text = snapshot.detail
             ?.takeIf { it.isNotBlank() }
             ?.let { "$endpoint · $it" }
@@ -240,37 +265,87 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startBridge(autoStart: Boolean = false) {
-        val host = hostInput.text.toString().trim()
-        val port = portInput.text.toString().trim().toIntOrNull()
-
-        if (host.isBlank() || host.length > 253 || host.any { it.isWhitespace() || it.code < 0x20 }) {
-            toast("Enter a valid host")
+        if (trust.laptop == null) {
+            if (!autoStart) confirmInvitation(pinInput.text.toString().trim())
             return
         }
-        if (port == null || port !in 1..65535) {
-            toast("Enter a port between 1 and 65535")
+        if (autoStart) startConnection(Intent(this, UKeyService::class.java))
+        else chooseRoute()
+    }
+
+    private fun confirmInvitation(raw: String) {
+        if (trust.laptop != null) return
+        val peer = runCatching { Invitation.parse(raw).laptop }.getOrNull()
+        if (peer == null) {
+            toast("Paste the complete invitation from your laptop.")
             return
         }
-
-        prefs.edit()
-            .putString(UKeyService.KEY_HOST, host)
-            .putInt(UKeyService.KEY_PORT, port)
-            .putBoolean(UKeyService.KEY_ENABLED, true)
-            .apply()
-
-        val pin = pinInput.text.toString().trim()
-        val intent = Intent(this, UKeyService::class.java)
-            .setAction(UKeyService.ACTION_CONNECT)
-            .putExtra(UKeyService.EXTRA_HOST, host)
-            .putExtra(UKeyService.EXTRA_PORT, port)
-        if (pin.isNotBlank()) {
-            intent.putExtra(UKeyService.EXTRA_PAIRING_PIN, pin)
-        }
-        ContextCompat.startForegroundService(this, intent)
-
-        if (!autoStart) {
+        fun pair(usb: Boolean) {
+            pinInput.text.clear()
+            val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+                .putExtra(UKeyService.EXTRA_INVITATION, raw).putExtra(UKeyService.EXTRA_USB, usb)
+            startConnection(intent)
             hideKeyboard()
         }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Pair with ${peer.name}?")
+            .setMessage("Compare this fingerprint with the one on your laptop.\n\n${peer.fingerprint}")
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("USB tunnel") { _, _ -> pair(true) }
+            .setPositiveButton("Pair") { _, _ -> pair(false) }.show()
+    }
+
+    private fun chooseRoute() {
+        val peer = trust.laptop ?: return
+        val intent = Intent(this, UKeyService::class.java).setAction(UKeyService.ACTION_CONNECT)
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Connect to ${peer.name}")
+            .setItems(arrayOf("Find on Wi-Fi", "Enter laptop address", "Use USB tunnel")) { _, route ->
+                when (route) {
+                    0 -> startConnection(intent.putExtra(UKeyService.EXTRA_USB, false))
+                    1 -> showEndpointDialog(intent, peer)
+                    2 -> startConnection(intent.putExtra(UKeyService.EXTRA_USB, true))
+                }
+            }.show()
+    }
+
+    private fun showEndpointDialog(intent: Intent, peer: Laptop) {
+        val host = EditText(this).apply { setSingleLine(); hint = "Laptop host"; setText(peer.host) }
+        val port = EditText(this).apply {
+            setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = "Port"
+            setText(peer.port.toString())
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 8, 32, 8)
+            addView(host)
+            addView(port)
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Laptop address").setView(fields)
+            .setNegativeButton("Cancel", null).setPositiveButton("Connect", null).show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val address = host.text.toString().trim()
+            val number = port.text.toString().toIntOrNull()
+            if (address.length !in 1..253 || !address.matches(Regex("[A-Za-z0-9:.%-]+"))) {
+                host.error = "Enter a hostname or IP address"
+            } else if (number == null || number !in 1..65535) {
+                port.error = "Use a port from 1 to 65535"
+            } else {
+                startConnection(intent.putExtra(UKeyService.EXTRA_ENDPOINT_HOST, address)
+                    .putExtra(UKeyService.EXTRA_ENDPOINT_PORT, number)
+                    .putExtra(UKeyService.EXTRA_USB, false))
+                dialog.dismiss()
+            }
+        }
+    }
+
+    private fun startConnection(intent: Intent) {
+        try { ContextCompat.startForegroundService(this, intent) }
+        catch (_: IllegalStateException) { toast("Open uKey in the foreground to reconnect.") }
+        catch (_: SecurityException) { toast("Android could not start the connection. Check app permissions.") }
     }
 
     private fun stopBridge() {
@@ -282,8 +357,6 @@ class MainActivity : AppCompatActivity() {
         renderConnection(
             ConnectionSnapshot(
                 phase = ConnectionPhase.DISCONNECTED,
-                host = hostInput.text.toString(),
-                port = portInput.text.toString().toIntOrNull() ?: UKeyService.DEFAULT_PORT,
                 detail = "Bridge stopped",
             ),
         )
@@ -355,8 +428,11 @@ class MainActivity : AppCompatActivity() {
                     result: BiometricPrompt.AuthenticationResult,
                 ) {
                     val outcome = try {
+                        check(BridgeState.pending.value === challenge)
                         val signature = result.cryptoObject?.signature
                             ?: throw IllegalStateException("biometric result has no signature")
+                        check(signature === challenge.signature)
+                        signature.update(challenge.digest)
                         AuthOutcome.Signed(DerUtils.derToRaw(signature.sign()))
                     } catch (exc: Exception) {
                         AuthOutcome.Failure(
@@ -385,9 +461,13 @@ class MainActivity : AppCompatActivity() {
         )
 
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(getString(R.string.biometric_title))
+            .setTitle(when (challenge.kind) {
+                AuthKind.REGISTRATION -> "Create security key"
+                AuthKind.LINK_LEGACY -> "Link existing key to this service"
+                AuthKind.ASSERTION -> if (challenge.rpId.startsWith("ssh:")) "Approve SSH authentication" else "Approve sign-in"
+            })
             .setSubtitle(getString(R.string.biometric_subtitle, challenge.rpId))
-            .setDescription(getString(R.string.biometric_description))
+            .setDescription(if (challenge.kind == AuthKind.LINK_LEGACY) "Confirm this is the original service for the existing key." else "Use your biometric to approve this request.")
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText(getString(R.string.biometric_cancel))
             .build()

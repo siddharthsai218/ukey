@@ -75,16 +75,16 @@ echo -e "Detected distribution: ${BOLD}${PRETTY_NAME:-$DISTRO}${NC}"
 install_distro_packages() {
     case "$DISTRO" in
         fedora|rhel|centos|almalinux|rocky)
-            if ! command -v fido2-token &>/dev/null || ! command -v setfacl &>/dev/null; then
+            if ! command -v fido2-token &>/dev/null || ! command -v setfacl &>/dev/null || ! command -v avahi-publish-service &>/dev/null; then
                 echo -e "${YELLOW}Installing Fedora device tools...${NC}"
-                sudo dnf install -y fido2-tools python3-pip acl
+                sudo dnf install -y fido2-tools python3-pip acl avahi-tools avahi
             fi
             ;;
         ubuntu|debian|pop|linuxmint|elementary)
-            if ! command -v fido2-token &>/dev/null || ! dpkg -s python3-venv &>/dev/null; then
+            if ! command -v fido2-token &>/dev/null || ! command -v avahi-publish-service &>/dev/null || ! dpkg -s python3-venv &>/dev/null; then
                 echo -e "${YELLOW}Installing fido2-tools and python3-venv via apt-get...${NC}"
                 sudo apt-get update -qq
-                sudo apt-get install -y fido2-tools python3-venv python3-pip
+                sudo apt-get install -y fido2-tools python3-venv python3-pip avahi-utils
             fi
             ;;
         arch|manjaro|endeavouros)
@@ -101,11 +101,11 @@ install_distro_packages() {
             ;;
         *)
             if [[ "${DISTRO_LIKE:-}" == *"debian"* || "${DISTRO_LIKE:-}" == *"ubuntu"* ]]; then
-                sudo apt-get update -qq && sudo apt-get install -y fido2-tools python3-venv python3-pip
+                sudo apt-get update -qq && sudo apt-get install -y fido2-tools python3-venv python3-pip avahi-utils
             elif [[ "${DISTRO_LIKE:-}" == *"arch"* ]]; then
                 sudo pacman -S --noconfirm --needed libfido2 python python-pip
             elif [[ "${DISTRO_LIKE:-}" == *"fedora"* || "${DISTRO_LIKE:-}" == *"rhel"* ]]; then
-                sudo dnf install -y fido2-tools python3-pip acl
+                sudo dnf install -y fido2-tools python3-pip acl avahi-tools avahi
             else
                 echo -e "${YELLOW}Unrecognized distro family. Ensure python3-venv and fido2-tools are installed.${NC}"
             fi
@@ -125,6 +125,7 @@ if [[ ! -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
 fi
 "$SCRIPT_DIR/.venv/bin/python" -m pip install -r "$SCRIPT_DIR/requirements.txt"
 install_commands
+"$SCRIPT_DIR/.venv/bin/python" "$SCRIPT_DIR/scripts/install_desktop_entry.py"
 echo -e "${GREEN}✓ Python virtual environment ready.${NC}"
 
 # Step 4: Install the user service and safe default configuration
@@ -156,6 +157,6 @@ done
 echo -e "\n${GREEN}========================================================================${NC}"
 echo -e "${BOLD}${GREEN}Installation complete!${NC}"
 echo -e "${GREEN}========================================================================${NC}"
-echo "Open the laptop hub with ukey hub."
+echo "Open uKey Hub in your applications menu, or run ukey hub."
 echo "For terminal controls run ukey, or ukey --help to list commands."
 echo "For diagnostics run ukey doctor."
